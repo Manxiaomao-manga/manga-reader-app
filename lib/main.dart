@@ -1,10 +1,13 @@
 import 'dart:async';
 import 'dart:collection';
+import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_inappwebview/flutter_inappwebview.dart';
 import 'package:url_launcher/url_launcher.dart';
 import 'package:package_info_plus/package_info_plus.dart';
+import 'package:path_provider/path_provider.dart';
+import 'package:http/http.dart' as http;
 import 'update_checker.dart';
 
 // Domain failover list (in priority order). If the primary domain becomes
@@ -12,6 +15,60 @@ import 'update_checker.dart';
 // same page on the next domain instead of leaving the user stuck on a
 // browser error page — all 3 domains serve the identical site.
 const _domains = ['go-now.uk', 'come100.com', 'manxiaomao.com'];
+
+// ── 线路选择（2.3.0）──────────────────────────────────────────────
+// 线路1 = manga.go-now.uk（Cloudflare），线路2 = cn.manxiaomao.com（腾讯云香港，
+// 中国大陆读者通常快很多）。App 打开后在背景各测 2 次 /__ping，另一条快超过
+// _lineGapMs 就经由 /api/line_switch.php 交接登录后切过去，并记住选择，下次直接用。
+// 线路2 连不上时自动退回线路1。每 30 分钟最多重测一次（随页面载入触发）。
+const _cnLineHost = 'cn.manxiaomao.com';
+const _lineGapMs = 100;
+const _appUaTag = 'MangaXiaomaoApp/2.3.0';
+String? _savedLineHost;
+
+Future<File> _lineFile() async =>
+    File('${(await getApplicationSupportDirectory()).path}/line_host.txt');
+
+Future<String?> _readLineHost() async {
+  try {
+    final f = await _lineFile();
+    if (await f.exists()) {
+      final v = (await f.readAsString()).trim();
+      if (v == _cnLineHost) return v;
+    }
+  } catch (_) {}
+  return null;
+}
+
+Future<void> _writeLineHost(String? h) async {
+  try {
+    await (await _lineFile()).writeAsString(h ?? '');
+  } catch (_) {}
+}
+
+// 同一个连线测 2 次取较快的（第 2 次已省掉建立连线的时间，比较接近实际翻页速度）
+Future<int?> _pingMs(String host) async {
+  final client = http.Client();
+  int? best;
+  try {
+    for (var i = 0; i < 2; i++) {
+      final sw = Stopwatch()..start();
+      try {
+        final r = await client.get(
+          Uri.parse('https://$host/__ping?t=${DateTime.now().millisecondsSinceEpoch}'),
+          headers: const {'User-Agent': _appUaTag},
+        ).timeout(const Duration(seconds: 4));
+        if (r.statusCode == 204 || r.statusCode == 200) {
+          final ms = sw.elapsedMilliseconds;
+          if (best == null || ms < best) best = ms;
+        }
+      } catch (_) {}
+    }
+  } finally {
+    client.close();
+  }
+  return best;
+}
 
 const _tabPaths = [
   _TabDef(Icons.home_rounded, '首页', '/'),
@@ -169,8 +226,9 @@ a.btn{display:inline-block;background:linear-gradient(135deg,#e8645a,#7c6af7);co
 </div></body></html>
 ''';
 
-void main() {
+Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  _savedLineHost = await _readLineHost();
   SystemChrome.setSystemUIOverlayStyle(const SystemUiOverlayStyle(
     statusBarColor: Colors.transparent,
     statusBarIconBrightness: Brightness.light,
@@ -223,8 +281,13 @@ class _MainPageState extends State<MainPage> {
   double _progress = 1.0;
   bool _isReaderPage = false;
   bool _updateCheckedThisSession = false;
+  String? _lineHost = _savedLineHost;   // null = 线路1（go-now），否则 = 线路2 网址
+  bool _measuring = false;
+  DateTime? _lastMeasure;
 
-  String get _currentBase => 'https://manga.${_domains[_domainIdx]}';
+  String get _currentBase => (_lineHost != null && _domainIdx == 0)
+      ? 'https://$_lineHost'
+      : 'https://manga.${_domains[_domainIdx]}';
   String _tabUrl(int i) => _currentBase + _tabPaths[i].path;
 
   // Only the manga domains participate in automatic failover. External
@@ -233,7 +296,8 @@ class _MainPageState extends State<MainPage> {
   // manga host and eventually show the local offline screen.
   bool _isMangaHost(Uri? url) {
     final host = url?.host.toLowerCase() ?? '';
-    return _domains.any((d) => host == 'manga.${d.toLowerCase()}');
+    return host == _cnLineHost ||
+        _domains.any((d) => host == 'manga.${d.toLowerCase()}');
   }
 
   bool _isReaderUrl(Uri? url) =>
@@ -296,6 +360,13 @@ class _MainPageState extends State<MainPage> {
   // instead of leaving Android's native "web page not available" screen up.
   void _failoverTo(Uri failedUrl) {
     if (_isReaderUrl(failedUrl)) return;
+    // 线路2 连不上：退回线路1（go-now），并记住，下次打开直接用线路1
+    if (_lineHost != null && failedUrl.host.toLowerCase() == _lineHost) {
+      _lineHost = null;
+      _writeLineHost(null);
+      _loadUrl(failedUrl.replace(host: 'manga.${_domains[0]}'));
+      return;
+    }
     if (_domainIdx >= _domains.length - 1) {
       _loadTimer?.cancel();
       _ctrl?.loadData(data: _offlineHtml, mimeType: 'text/html', encoding: 'utf8');
@@ -313,6 +384,52 @@ class _MainPageState extends State<MainPage> {
     _loadUrl(Uri.parse(_tabUrl(_idx)));
   }
 
+  Future<void> _maybeMeasureLines() async {
+    if (_measuring) return;
+    if (_lastMeasure != null &&
+        DateTime.now().difference(_lastMeasure!) < const Duration(minutes: 30)) {
+      return;
+    }
+    _measuring = true;
+    try {
+      final r = await Future.wait([_pingMs('manga.${_domains[0]}'), _pingMs(_cnLineHost)]);
+      _lastMeasure = DateTime.now();
+      final m = r[0], c = r[1];
+      final onCn = _lineHost == _cnLineHost;
+      String? want;
+      if (onCn) {
+        if (m != null && (c == null || c - m > _lineGapMs)) want = 'main';
+      } else {
+        if (c != null && (m == null || m - c > _lineGapMs)) want = 'cn';
+      }
+      // 正在看漫画时不打断；只在默认网域（没有进入备援网域）时切换
+      if (want == null || _domainIdx != 0 || _isReaderPage || !mounted) return;
+      await _switchLine(want, onCn ? c : m, want == 'cn' ? c : m);
+    } finally {
+      _measuring = false;
+    }
+  }
+
+  Future<void> _switchLine(String to, int? fromMs, int? toMs) async {
+    final cur = await _ctrl?.getUrl();
+    var path = _tabPaths[_idx].path;
+    if (cur != null && _isMangaHost(cur)) {
+      path = (cur.path.isEmpty ? '/' : cur.path) + (cur.hasQuery ? '?${cur.query}' : '');
+    }
+    final from = _currentBase;
+    _lineHost = to == 'cn' ? _cnLineHost : null;
+    _writeLineHost(_lineHost);
+    _loadUrl(Uri.parse(
+        '$from/api/line_switch.php?to=$to&auto=1&app=1&r=${Uri.encodeComponent(path)}'));
+    if (!mounted) return;
+    final n = to == 'cn' ? 2 : 1;
+    final before = fromMs == null ? '连不上' : '${fromMs}ms';
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+      content: Text('⚡ 已自动切换到更快的线路$n（${toMs ?? '-'}ms，原本 $before）'),
+      duration: const Duration(seconds: 3),
+    ));
+  }
+
   Future<void> _injectAppVersion(Uri? url) async {
     if (url == null || !url.path.endsWith('/user/settings.php')) return;
     final info = await PackageInfo.fromPlatform();
@@ -322,7 +439,7 @@ class _MainPageState extends State<MainPage> {
   if (document.getElementById('appVersionLabel')) return true;
   var logout = Array.from(document.querySelectorAll('a[href]')).find(function(a) {
     try { return new URL(a.href, location.href).pathname.endsWith('/user/logout.php'); }
-    catch (e) { return /\\/user\\/logout\\.php(?:[?#]|$)/.test(a.getAttribute('href') || ''); }
+    catch (e) { return /\\/user\\/logout\\.php(?:[?#]|\$)/.test(a.getAttribute('href') || ''); }
   });
   if (!logout || !logout.parentNode) return false;
   var label = document.createElement('div');
@@ -395,7 +512,7 @@ class _MainPageState extends State<MainPage> {
                       // official app. Keep this marker in every WebView
                       // request so the app remains on its APK-only domain
                       // instead of being redirected and losing its session.
-                      'MangaXiaomaoApp/2.2.2',
+                      _appUaTag,
                 ),
                 onWebViewCreated: (c) {
                   _ctrl = c;
@@ -418,6 +535,7 @@ class _MainPageState extends State<MainPage> {
                     _updateCheckedThisSession = true;
                     checkForUpdate(context, silent: true);
                   }
+                  _maybeMeasureLines();
                 },
                 onReceivedError: (c, request, error) {
                   // Only fail over on the main page request, not a broken

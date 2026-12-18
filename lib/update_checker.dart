@@ -17,7 +17,7 @@ Future<Map<String, dynamic>?> _fetchLatestVersion() async {
       final resp = await http
           .get(
             Uri.parse('https://manga.$d/api/app_version.php'),
-            headers: const {'User-Agent': 'MangaXiaomaoApp/2.2.2'},
+            headers: const {'User-Agent': 'MangaXiaomaoApp/2.3.0'},
           )
           .timeout(const Duration(seconds: 6));
       if (resp.statusCode == 200) {
@@ -55,14 +55,17 @@ Future<void> checkForUpdate(BuildContext context, {required bool silent}) async 
     return;
   }
 
-  // Automatic background checks are silent by design. Only the explicit
-  // "检查更新" action should open the update dialog.
-  if (silent) return;
+  // 2.3.0：自动检查（App 打开时）也会提醒——
+  //   强制更新：每次打开都跳出、不能关闭；一般新版本：同一个版本只提醒一次。
+  final force = info['force'] == true;
+  if (silent && !force) {
+    if (await _alreadyPrompted(latestCode)) return;
+    await _markPrompted(latestCode);
+  }
 
   if (!context.mounted) return;
   final versionName = info['version_name'] as String? ?? '';
   final notes = info['notes'] as String? ?? '';
-  final force = info['force'] == true;
   final downloadUrl = info['download_url'] as String? ?? '';
 
   await showDialog(
@@ -98,6 +101,24 @@ Future<void> checkForUpdate(BuildContext context, {required bool silent}) async 
       ),
     ),
   );
+}
+
+Future<File> _promptFile() async =>
+    File('${(await getApplicationSupportDirectory()).path}/update_prompted.txt');
+
+Future<bool> _alreadyPrompted(int code) async {
+  try {
+    final f = await _promptFile();
+    return await f.exists() && (await f.readAsString()).trim() == '$code';
+  } catch (_) {
+    return false;
+  }
+}
+
+Future<void> _markPrompted(int code) async {
+  try {
+    await (await _promptFile()).writeAsString('$code');
+  } catch (_) {}
 }
 
 void _showSnack(BuildContext context, String msg) {
