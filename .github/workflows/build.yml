@@ -111,7 +111,7 @@ jobs:
           set +e
           # 测试分支（test-*）打包时开 WebView 除错，正式版不开
           EXTRA=""
-          case "${GITHUB_REF_NAME}" in test-*) EXTRA="--dart-define=MXM_TEST=1";; esac
+          case "${GITHUB_REF_NAME}" in test-*) EXTRA="--dart-define=MXM_TEST=true";; esac
           echo "ref=${GITHUB_REF_NAME} extra=${EXTRA}"
           flutter build apk --release $EXTRA 2>&1 | tee build-output.log
           status=${PIPESTATUS[0]}
