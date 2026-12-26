@@ -459,7 +459,9 @@ class _MainPageState extends State<MainPage> with WidgetsBindingObserver {
   bool _openingOfflineLib = false;
   // Android 的 WebView 在网页「载入失败」时也会触发 onLoadStop；
   // 记下失败的网址，onLoadStop 遇到它就当作失败，不能当成「成功打开」（2.3.1 测试版 2）
-  String? _failedUrl;
+  // 2.4.0：改成记住所有载入失败的网址（失败的「载入结束」讯号可能晚到，
+  // 晚于下一页已开始载入；只记一个会被清掉，误当成功 → 记错网站、离开没网模式）
+  final Set<String> _failedUrls = {};
   List<String> _offlineLibHosts = const [];
   int _offlineLibIdx = 0;
   bool _measuring = false;
@@ -919,7 +921,8 @@ class _MainPageState extends State<MainPage> with WidgetsBindingObserver {
                   _armTimeout(Uri.parse(_tabUrl(0)));
                 },
                 onLoadStart: (c, url) {
-                  _failedUrl = null;
+                  // 同一个网址重新载入：之前的失败不算了
+                  if (url != null) _failedUrls.remove(url.toString());
                   _showCover();
                   setState(() => _progress = 0.05);
                 },
@@ -932,7 +935,7 @@ class _MainPageState extends State<MainPage> with WidgetsBindingObserver {
                 onLoadStop: (c, url) {
                   _hideCover();
                   // 载入失败的页面也会走到这里：不要取消下一个网址的计时，也不要当成成功
-                  if (url != null && _failedUrl != null && url.toString() == _failedUrl) {
+                  if (url != null && _failedUrls.remove(url.toString())) {
                     _ptr?.endRefreshing();
                     return;
                   }
@@ -965,6 +968,10 @@ class _MainPageState extends State<MainPage> with WidgetsBindingObserver {
                   _maybeMeasureLines();
                 },
                 onReceivedError: (c, request, error) {
+                  if ((request.isForMainFrame ?? true) && _isMangaHost(request.url)) {
+                    if (_failedUrls.length > 50) _failedUrls.clear();
+                    _failedUrls.add(request.url.toString());
+                  }
                   // 2.4.0：没网时点开已在 App 书架的章节 → 直接用 App 的离线阅读器
                   if ((request.isForMainFrame ?? true) &&
                       _isMangaHost(request.url) &&
@@ -986,7 +993,6 @@ class _MainPageState extends State<MainPage> with WidgetsBindingObserver {
                   if ((request.isForMainFrame ?? true) &&
                       _isMangaHost(request.url) &&
                       !_isReaderUrl(request.url)) {
-                    _failedUrl = request.url.toString();
                     _loadTimer?.cancel();
                     if (_openingOfflineLib) {
                       // 这个网站没有离线书架：换下一个试
