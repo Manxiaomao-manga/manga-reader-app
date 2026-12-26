@@ -622,7 +622,7 @@ class _MainPageState extends State<MainPage> with WidgetsBindingObserver {
   Future<void> _injectAppVersion(Uri? url) async {
     if (url == null || !url.path.endsWith('/user/settings.php')) return;
     final info = await PackageInfo.fromPlatform();
-    final version = info.version.replaceAll("'", '');
+    final version = info.version.replaceAll("'", '') + (_kTestBuild ? ' 测试版' : '');
     final source = '''
 (function() {
   if (document.getElementById('appVersionLabel')) return true;
