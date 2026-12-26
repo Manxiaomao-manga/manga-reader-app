@@ -20,14 +20,19 @@ import 'offline/asset_file.dart';
 // unreachable (DNS block, DDoS, outage), the app automatically retries the
 // same page on the next domain instead of leaving the user stuck on a
 // browser error page — all 3 domains serve the identical site.
-const _domains = ['go-now.uk', 'come100.com', 'manxiaomao.com'];
+// 2.4.0：跟网页一样，线路1 = manga.manxiaomao.com；go-now / come100 只当连不上时的备援
+const _domains = ['manxiaomao.com', 'go-now.uk', 'come100.com'];
 
 // ── 线路选择（2.3.0）──────────────────────────────────────────────
-// 线路1 = manga.go-now.uk（Cloudflare），线路2 = cn.manxiaomao.com（腾讯云香港，
+// 线路1 = manga.manxiaomao.com（Cloudflare），线路2 = new.manxiaomao.com（腾讯云香港，
 // 中国大陆读者通常快很多）。App 打开后在背景各测 2 次 /__ping，另一条快超过
 // _lineGapMs 就经由 /api/line_switch.php 交接登录后切过去，并记住选择，下次直接用。
 // 线路2 连不上时自动退回线路1。每 30 分钟最多重测一次（随页面载入触发）。
-const _cnLineHost = 'cn.manxiaomao.com';
+// 2.4.0：线路2 改用 new.manxiaomao.com（跟网页一样）；旧的 cn 仍当成漫画网址（旧版资料、交接用）
+const _cnLineHost = 'new.manxiaomao.com';
+const _cnLineHostOld = 'cn.manxiaomao.com';
+// 2.4.0 第一次打开：把旧网址（go-now／cn）的登录交接到新网址，只做一次
+String? _migrateUrl;
 const _lineGapMs = 100;
 const _appUaTag = 'MangaXiaomaoApp/2.4.0';
 String? _savedLineHost;
@@ -44,7 +49,7 @@ late final String _offlineRoot;
 
 bool _isMangaHostName(String host) {
   final h = host.toLowerCase();
-  return h == _cnLineHost || _domains.any((d) => h == 'manga.$d');
+  return h == _cnLineHost || h == _cnLineHostOld || _domains.any((d) => h == 'manga.$d');
 }
 
 Future<String> _cookieHeader(String host) async {
@@ -69,7 +74,7 @@ Future<void> _initOffline() async {
     store: _store,
     userAgent: _webUa,
     cookieFor: _cookieHeader,
-    allowedHosts: {_cnLineHost, ..._domains.map((d) => 'manga.$d')},
+    allowedHosts: {_cnLineHost, _cnLineHostOld, ..._domains.map((d) => 'manga.$d')},
     freeSpace: () async {
       try {
         return await const MethodChannel('mxm/storage').invokeMethod<int>('free');
@@ -94,7 +99,7 @@ Future<String?> _readOkHost() async {
     final f = await _okHostFile();
     if (await f.exists()) {
       final v = (await f.readAsString()).trim().toLowerCase();
-      if (v == _cnLineHost || _domains.any((d) => v == 'manga.$d')) return v;
+      if (_isMangaHostName(v)) return v;
     }
   } catch (_) {}
   return null;
@@ -114,7 +119,35 @@ Future<String?> _readLineHost() async {
     final f = await _lineFile();
     if (await f.exists()) {
       final v = (await f.readAsString()).trim();
-      if (v == _cnLineHost) return v;
+      if (v == _cnLineHost || v == _cnLineHostOld) return _cnLineHost; // 旧版存的 cn → 新的线路2
+    }
+  } catch (_) {}
+  return null;
+}
+
+// 2.4.0 网址改成跟网页一样。从旧版升级上来、原本在旧网址登录的人：第一次打开先到旧网址
+// 呼叫 line_switch.php，服务器把登录交接到新网址（manga.manxiaomao.com／new.manxiaomao.com）
+Future<String?> _planHostMigration() async {
+  try {
+    final dir = (await getApplicationSupportDirectory()).path;
+    final mark = File('$dir/host_v24.txt');
+    if (await mark.exists()) return null;
+    await mark.writeAsString('1');
+    final ok = _savedOkHost;
+    if (ok == null) return null; // 新安装：没有旧登录
+    final rawLine = await (() async {
+      try {
+        final f = File('$dir/line_host.txt');
+        return await f.exists() ? (await f.readAsString()).trim().toLowerCase() : '';
+      } catch (_) {
+        return '';
+      }
+    })();
+    if (rawLine == _cnLineHostOld || ok == _cnLineHostOld) {
+      return 'https://$_cnLineHostOld/api/line_switch.php?to=cn&auto=1&app=1&r=%2F';
+    }
+    if (ok == 'manga.go-now.uk' || ok == 'manga.come100.com') {
+      return 'https://$ok/api/line_switch.php?to=main&auto=1&app=1&r=%2F';
     }
   } catch (_) {}
   return null;
@@ -175,7 +208,7 @@ const _initJs = r'''
 (function() {
   // ── 2.4.0 App 离线书架：给网站用的接口 ──
   var _H = location.hostname.toLowerCase();
-  var _isManga = _H === 'cn.manxiaomao.com' || /^manga\.(go-now\.uk|come100\.com|manxiaomao\.com)$/.test(_H);
+  var _isManga = _H === 'cn.manxiaomao.com' || _H === 'new.manxiaomao.com' || /^manga\.(go-now\.uk|come100\.com|manxiaomao\.com)$/.test(_H);
   var _rm = null;
   if (_isManga) {
     window.__mxmNative = { v: 1 };
@@ -393,6 +426,7 @@ Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   _savedLineHost = await _readLineHost();
   _savedOkHost = await _readOkHost();
+  _migrateUrl = await _planHostMigration();
   await _initOffline();
   if (_kTestBuild) {
     try {
@@ -451,7 +485,7 @@ class _MainPageState extends State<MainPage> with WidgetsBindingObserver {
   double _progress = 1.0;
   bool _isReaderPage = false;
   bool _updateCheckedThisSession = false;
-  String? _lineHost = _savedLineHost;   // null = 线路1（go-now），否则 = 线路2 网址
+  String? _lineHost = _savedLineHost;   // null = 线路1（manga.manxiaomao.com），否则 = 线路2 网址
   // 线路2 连不上时先只在记忆里改回线路1，等线路1 真的打开成功才存档；
   // 以免手机完全没网时把使用者的线路2 设定洗掉（2.3.1）
   bool _pendingLineReset = false;
@@ -491,8 +525,7 @@ class _MainPageState extends State<MainPage> with WidgetsBindingObserver {
   // manga host and eventually show the local offline screen.
   bool _isMangaHost(Uri? url) {
     final host = url?.host.toLowerCase() ?? '';
-    return host == _cnLineHost ||
-        _domains.any((d) => host == 'manga.${d.toLowerCase()}');
+    return _isMangaHostName(host);
   }
 
   bool _isReaderUrl(Uri? url) =>
@@ -553,11 +586,22 @@ class _MainPageState extends State<MainPage> with WidgetsBindingObserver {
     super.dispose();
   }
 
-  void _switchTab(int i) {
+  Future<void> _switchTab(int i) async {
     setState(() => _idx = i);
-    if (_offlineMode && _tabPaths[i].path == '/user/library.php') {
-      _openNativeLibrary();
-      return;
+    if (_tabPaths[i].path == '/user/library.php') {
+      // 没网时点「书架」＝开 App 离线书架。除了 _offlineMode，也直接看画面上是不是
+      // App 自己的「没有网络」页（about:blank / data:）或离线书架：没网冷启动的头几秒，
+      // 晚到的网站载入讯号可能把 _offlineMode 改回 false（小米 10T 实测，2026-12-26）
+      var offline = _offlineMode;
+      if (!offline) {
+        final cur = await _ctrl?.getUrl();
+        final s = cur?.toString() ?? '';
+        offline = s.isEmpty || s == 'about:blank' || s.startsWith('data:') || cur?.host == 'appassets.androidplatform.net';
+      }
+      if (offline) {
+        _openNativeLibrary();
+        return;
+      }
     }
     _loadUrl(Uri.parse(_tabUrl(i)));
   }
@@ -569,7 +613,7 @@ class _MainPageState extends State<MainPage> with WidgetsBindingObserver {
   // instead of leaving Android's native "web page not available" screen up.
   void _failoverTo(Uri failedUrl) {
     if (_isReaderUrl(failedUrl)) return;
-    // 线路2 连不上：退回线路1（go-now），并记住，下次打开直接用线路1
+    // 线路2 连不上：退回线路1，并记住，下次打开直接用线路1
     if (_lineHost != null && failedUrl.host.toLowerCase() == _lineHost) {
       _lineBeforeFail = _lineHost;
       _lineHost = null;
@@ -704,6 +748,7 @@ class _MainPageState extends State<MainPage> with WidgetsBindingObserver {
     add(_lastOkHost);
     add(_savedLineHost);
     add(_cnLineHost);
+    add(_cnLineHostOld);
     for (final d in _domains) { add('manga.$d'); }
     _offlineLibHosts = hosts;
     _offlineLibIdx = 0;
@@ -896,7 +941,7 @@ class _MainPageState extends State<MainPage> with WidgetsBindingObserver {
           child: Stack(
             children: [
               InAppWebView(
-                initialUrlRequest: URLRequest(url: WebUri(_tabUrl(0))),
+                initialUrlRequest: URLRequest(url: WebUri(_migrateUrl ?? _tabUrl(0))),
                 pullToRefreshController: _ptr,
                 initialUserScripts: UnmodifiableListView([
                   UserScript(
@@ -936,7 +981,7 @@ class _MainPageState extends State<MainPage> with WidgetsBindingObserver {
                   _dl.onChange = (_) => _schedulePush();
                   // initialUrlRequest's load isn't routed through _loadUrl,
                   // so arm the same bounded timeout for it manually.
-                  _armTimeout(Uri.parse(_tabUrl(0)));
+                  _armTimeout(Uri.parse(_migrateUrl ?? _tabUrl(0)));
                 },
                 onLoadStart: (c, url) {
                   // 同一个网址重新载入：之前的失败不算了

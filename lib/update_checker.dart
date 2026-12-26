@@ -9,7 +9,7 @@ import 'package:open_filex/open_filex.dart';
 // Same failover domain list as main.dart — the version-check endpoint is
 // tried on each in turn so a single blocked/down domain doesn't prevent
 // the update check from ever completing.
-const _versionCheckDomains = ['go-now.uk', 'come100.com', 'manxiaomao.com'];
+const _versionCheckDomains = ['manxiaomao.com', 'go-now.uk', 'come100.com'];
 
 Future<Map<String, dynamic>?> _fetchLatestVersion() async {
   for (final d in _versionCheckDomains) {
