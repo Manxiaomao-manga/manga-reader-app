@@ -395,7 +395,9 @@ Future<void> main() async {
   _savedOkHost = await _readOkHost();
   await _initOffline();
   if (_kTestBuild) {
-    await InAppWebViewController.setWebContentsDebuggingEnabled(true);
+    try {
+      await const MethodChannel('mxm/storage').invokeMethod('debug');
+    } catch (_) {}
   }
   SystemChrome.setSystemUIOverlayStyle(const SystemUiOverlayStyle(
     statusBarColor: Colors.transparent,
