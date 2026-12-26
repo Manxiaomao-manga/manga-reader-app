@@ -23,8 +23,30 @@ const _domains = ['go-now.uk', 'come100.com', 'manxiaomao.com'];
 // 线路2 连不上时自动退回线路1。每 30 分钟最多重测一次（随页面载入触发）。
 const _cnLineHost = 'cn.manxiaomao.com';
 const _lineGapMs = 100;
-const _appUaTag = 'MangaXiaomaoApp/2.3.0';
+const _appUaTag = 'MangaXiaomaoApp/2.3.1';
 String? _savedLineHost;
+// 2.3.1：最后一次成功打开的网站（离线章节存在那个网站的浏览器缓存里，离线书架要回到同一个网站才看得到）
+String? _savedOkHost;
+
+Future<File> _okHostFile() async =>
+    File('${(await getApplicationSupportDirectory()).path}/last_ok_host.txt');
+
+Future<String?> _readOkHost() async {
+  try {
+    final f = await _okHostFile();
+    if (await f.exists()) {
+      final v = (await f.readAsString()).trim().toLowerCase();
+      if (v == _cnLineHost || _domains.any((d) => v == 'manga.$d')) return v;
+    }
+  } catch (_) {}
+  return null;
+}
+
+Future<void> _writeOkHost(String h) async {
+  try {
+    await (await _okHostFile()).writeAsString(h);
+  } catch (_) {}
+}
 
 Future<File> _lineFile() async =>
     File('${(await getApplicationSupportDirectory()).path}/line_host.txt');
@@ -221,14 +243,36 @@ a.btn{display:inline-block;background:linear-gradient(135deg,#e8645a,#7c6af7);co
 <div class="icon">📴</div>
 <h2>目前没有网络连接</h2>
 <p>请检查手机网络或 Wi-Fi 后重试。<br>已下载的离线章节仍可在「书架」中阅读。</p>
-<a class="btn" href="https://manga.go-now.uk/user/library.php">📚 打开离线书架</a>
+<a class="btn" href="app://offline-library">📚 打开离线书架</a>
 <a class="btn" href="app://retry">🔄 重试</a>
+</div></body></html>
+''';
+
+// 离线书架也打不开（这台手机在这个网站没有离线资料）时显示
+const _offlineLibFailHtml = '''
+<!doctype html><html><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+body{background:#0f0f23;color:#f0eef8;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;
+  display:flex;align-items:center;justify-content:center;min-height:100vh;text-align:center;padding:2rem;margin:0}
+.icon{font-size:3.2rem;margin-bottom:1rem}
+h2{font-size:1.1rem;margin-bottom:.6rem}
+p{color:#8888aa;font-size:.85rem;line-height:1.7;margin-bottom:1.5rem}
+a.btn{display:inline-block;background:linear-gradient(135deg,#e8645a,#7c6af7);color:#fff;border:none;
+  border-radius:8px;padding:.65rem 1.8rem;font-size:.9rem;font-weight:600;text-decoration:none;font-family:inherit}
+</style></head>
+<body><div>
+<div class="icon">📚</div>
+<h2>离线书架暂时打不开</h2>
+<p>这台手机可能还没有下载离线章节。<br>连上网络后，在漫画详情页点「📥 离线缓存」就能下载。</p>
+<a class="btn" href="app://retry">🔄 重试连线</a>
 </div></body></html>
 ''';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   _savedLineHost = await _readLineHost();
+  _savedOkHost = await _readOkHost();
   SystemChrome.setSystemUIOverlayStyle(const SystemUiOverlayStyle(
     statusBarColor: Colors.transparent,
     statusBarIconBrightness: Brightness.light,
@@ -282,6 +326,11 @@ class _MainPageState extends State<MainPage> {
   bool _isReaderPage = false;
   bool _updateCheckedThisSession = false;
   String? _lineHost = _savedLineHost;   // null = 线路1（go-now），否则 = 线路2 网址
+  // 线路2 连不上时先只在记忆里改回线路1，等线路1 真的打开成功才存档；
+  // 以免手机完全没网时把使用者的线路2 设定洗掉（2.3.1）
+  bool _pendingLineReset = false;
+  String? _lastOkHost = _savedOkHost;
+  bool _openingOfflineLib = false;
   bool _measuring = false;
   DateTime? _lastMeasure;
 
@@ -363,7 +412,7 @@ class _MainPageState extends State<MainPage> {
     // 线路2 连不上：退回线路1（go-now），并记住，下次打开直接用线路1
     if (_lineHost != null && failedUrl.host.toLowerCase() == _lineHost) {
       _lineHost = null;
-      _writeLineHost(null);
+      _pendingLineReset = true;
       _loadUrl(failedUrl.replace(host: 'manga.${_domains[0]}'));
       return;
     }
@@ -380,6 +429,7 @@ class _MainPageState extends State<MainPage> {
   // User tapped "retry" on the local offline page: start over from the
   // primary domain rather than staying stuck on whichever domain failed last.
   void _retryFromScratch() {
+    _openingOfflineLib = false;
     _domainIdx = 0;
     _loadUrl(Uri.parse(_tabUrl(_idx)));
   }
@@ -459,10 +509,15 @@ class _MainPageState extends State<MainPage> {
     }
   }
 
+  // 没网时打开离线书架：回到最后一次成功打开的网站（离线章节就存在那里），
+  // 由网站的 Service Worker 显示离线书架；这次载入不计时、也不切换备援网域。
   void _openOfflineLibrary() {
     _loadTimer?.cancel();
+    _attempt++;
+    _openingOfflineLib = true;
+    final base = _lastOkHost != null ? 'https://$_lastOkHost' : _currentBase;
     _ctrl?.loadUrl(
-      urlRequest: URLRequest(url: WebUri('$_currentBase/user/library.php')),
+      urlRequest: URLRequest(url: WebUri('$base/user/library.php')),
     );
   }
 
@@ -527,6 +582,18 @@ class _MainPageState extends State<MainPage> {
                 },
                 onLoadStop: (c, url) {
                   _loadTimer?.cancel();
+                  if (url != null && _isMangaHost(url)) {
+                    final h = url.host.toLowerCase();
+                    if (h != _lastOkHost) {
+                      _lastOkHost = h;
+                      _writeOkHost(h);
+                    }
+                    if (_pendingLineReset && h != _cnLineHost) {
+                      _pendingLineReset = false;
+                      _writeLineHost(null);
+                    }
+                    if (!url.path.endsWith('/user/library.php')) _openingOfflineLib = false;
+                  }
                   _ptr?.endRefreshing();
                   _updateReaderState(url);
                   _injectAppVersion(url);
@@ -547,6 +614,12 @@ class _MainPageState extends State<MainPage> {
                       _isMangaHost(request.url) &&
                       !_isReaderUrl(request.url)) {
                     _loadTimer?.cancel();
+                    if (_openingOfflineLib) {
+                      // 离线书架也打不开：显示说明，不要再绕回「没有网络」页
+                      _openingOfflineLib = false;
+                      _ctrl?.loadData(data: _offlineLibFailHtml, mimeType: 'text/html', encoding: 'utf8');
+                      return;
+                    }
                     _failoverTo(request.url);
                   }
                 },

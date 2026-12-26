@@ -122,6 +122,8 @@ jobs:
           if-no-files-found: error
 
       - name: Create / Update Release
+        # 只有主分支才更新公开的 Release；测试分支（test-*）只打包，安装包在 Actions 的 artifact
+        if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master'
         uses: ncipollo/release-action@v1
         with:
           artifacts: "MangaXiaomao.apk"
