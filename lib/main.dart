@@ -1015,6 +1015,18 @@ class _MainPageState extends State<MainPage> with WidgetsBindingObserver {
                       _pendingLineReset = false;
                       _writeLineHost(null);
                     }
+                    // 使用者在网页（我的 → 线路测速）手动切换线路后，App 跟着记住，
+                    // 不然点底部按钮又会回到原本的线路（2.4.0 修，2.3 起就有的问题）
+                    if (!_openingOfflineLib && !_pendingLineReset) {
+                      if ((h == _cnLineHost || h == _cnLineHostOld) && _lineHost == null) {
+                        _lineHost = _cnLineHost;
+                        _domainIdx = 0;
+                        _writeLineHost(_lineHost);
+                      } else if (h == 'manga.${_domains[0]}' && _lineHost != null) {
+                        _lineHost = null;
+                        _writeLineHost(null);
+                      }
+                    }
                     if (!url.path.endsWith('/user/library.php')) _openingOfflineLib = false;
                     // 连上网了：继续没做完的缓存、必要时重新验证阅读权限
                     _offlineMode = false;
