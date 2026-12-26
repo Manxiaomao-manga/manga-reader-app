@@ -33,6 +33,13 @@ jobs:
       - name: Install Flutter dependencies
         run: flutter pub get
 
+      # 2.4.0：每次打包前先做程序检查与自动测试，有错就不打包
+      - name: Analyze
+        run: flutter analyze --no-fatal-infos --no-fatal-warnings lib test
+
+      - name: Unit tests
+        run: flutter test
+
       # Release APKs must always use the same signing key. The keystore and
       # passwords are stored only in GitHub Actions Secrets and are never
       # committed to this repository.
@@ -102,7 +109,10 @@ jobs:
         run: |
           set -o pipefail
           set +e
-          flutter build apk --release 2>&1 | tee build-output.log
+          # 测试分支（test-*）打包时开 WebView 除错，正式版不开
+          EXTRA=""
+          case "$GITHUB_REF_NAME" in test-*) EXTRA="--dart-define=MXM_TEST=1";; esac
+          flutter build apk --release $EXTRA 2>&1 | tee build-output.log
           status=${PIPESTATUS[0]}
           if [ "$status" -ne 0 ]; then
             grep -Ei '(^| )(error|exception|failed|failure|cannot|invalid)|lib/.*:[0-9]+:' build-output.log | tail -n 30 | while IFS= read -r line; do

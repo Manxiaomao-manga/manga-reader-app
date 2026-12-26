@@ -1,5 +1,7 @@
 import 'dart:async';
 import 'dart:collection';
+import 'dart:convert';
+import 'dart:math' as math;
 import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -9,6 +11,9 @@ import 'package:package_info_plus/package_info_plus.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:http/http.dart' as http;
 import 'update_checker.dart';
+import 'offline/store.dart';
+import 'offline/downloader.dart';
+import 'offline/ui_html.dart';
 
 // Domain failover list (in priority order). If the primary domain becomes
 // unreachable (DNS block, DDoS, outage), the app automatically retries the
@@ -23,10 +28,55 @@ const _domains = ['go-now.uk', 'come100.com', 'manxiaomao.com'];
 // 线路2 连不上时自动退回线路1。每 30 分钟最多重测一次（随页面载入触发）。
 const _cnLineHost = 'cn.manxiaomao.com';
 const _lineGapMs = 100;
-const _appUaTag = 'MangaXiaomaoApp/2.3.1';
+const _appUaTag = 'MangaXiaomaoApp/2.4.0';
 String? _savedLineHost;
 // 2.3.1：最后一次成功打开的网站（离线章节存在那个网站的浏览器缓存里，离线书架要回到同一个网站才看得到）
 String? _savedOkHost;
+
+// ── 2.4.0：App 自己存档的离线书架（见 lib/offline/）──
+// 测试版（GitHub 测试分支打包时带 --dart-define=MXM_TEST=1）才开 WebView 除错，正式版不开
+const _kTestBuild = bool.fromEnvironment('MXM_TEST');
+const _offlineUiUrl = '$kAssetBase/_ui/index.html';
+late final OfflineStore _store;
+late final OfflineDownloader _dl;
+late final String _offlineRoot;
+
+bool _isMangaHostName(String host) {
+  final h = host.toLowerCase();
+  return h == _cnLineHost || _domains.any((d) => h == 'manga.$d');
+}
+
+Future<String> _cookieHeader(String host) async {
+  try {
+    final list = await CookieManager.instance().getCookies(url: WebUri('https://$host/'));
+    return list.map((c) => '${c.name}=${c.value}').join('; ');
+  } catch (_) {
+    return '';
+  }
+}
+
+Future<void> _initOffline() async {
+  _offlineRoot = '${(await getApplicationSupportDirectory()).path}/offline';
+  _store = OfflineStore(Directory(_offlineRoot));
+  await _store.load();
+  try {
+    final ui = File('$_offlineRoot/_ui/index.html');
+    await ui.parent.create(recursive: true);
+    await ui.writeAsString(offlineUiHtml);
+  } catch (_) {}
+  _dl = OfflineDownloader(
+    store: _store,
+    userAgent: _webUa,
+    cookieFor: _cookieHeader,
+    allowedHosts: {_cnLineHost, ..._domains.map((d) => 'manga.$d')},
+  );
+  await _dl.load();
+}
+
+const _webUa = 'Mozilla/5.0 (Linux; Android 12; Mobile) '
+    'AppleWebKit/537.36 (KHTML, like Gecko) '
+    'Chrome/120.0.0.0 Mobile Safari/537.36 '
+    '$_appUaTag';
 
 Future<File> _okHostFile() async =>
     File('${(await getApplicationSupportDirectory()).path}/last_ok_host.txt');
@@ -115,6 +165,68 @@ final _readerPathRe = RegExp(r'^/manga/[^/]+/[^/]+/?$');
 // and pad body for the bottom nav bar only on non-reader pages.
 const _initJs = r'''
 (function() {
+  // ── 2.4.0 App 离线书架：给网站用的接口 ──
+  var _H = location.hostname.toLowerCase();
+  var _isManga = _H === 'cn.manxiaomao.com' || /^manga\.(go-now\.uk|come100\.com|manxiaomao\.com)$/.test(_H);
+  var _rm = null;
+  if (_isManga) {
+    window.__mxmNative = { v: 1 };
+    var _rdy = new Promise(function(res) {
+      function ok() { return window.flutter_inappwebview && window.flutter_inappwebview.callHandler; }
+      if (ok()) { res(); return; }
+      window.addEventListener('flutterInAppWebViewPlatformReady', function() { res(); });
+      var n = 0, t = setInterval(function() { if (ok()) { clearInterval(t); res(); } else if (++n > 200) clearInterval(t); }, 50);
+    });
+    window.mxmNativeCall = function(op, a) {
+      return _rdy.then(function() { var o = a || {}; o.op = op; return window.flutter_inappwebview.callHandler('mxmNative', o); });
+    };
+    _rm = location.pathname.match(/^\/manga\/([^\/]+)\/([^\/]+)\/?$/);
+  }
+  if (_rm) {
+    var _slug = decodeURIComponent(_rm[1]), _r2 = decodeURIComponent(_rm[2]);
+    // 已缓存的章节：在线阅读也直接用手机里的图（又快又省流量）
+    window.mxmNativeCall('map', { slug: _slug, r2: _r2 }).then(function(res) {
+      if (!res || !res.map) return;
+      var map = res.map;
+      function canon(u) {
+        try {
+          var x = new URL(u, location.href), h = x.hostname.toLowerCase(), p = x.pathname;
+          if (h === 'img-2.come100.com' || h === 'img-cn.come100.com') {
+            if (p.indexOf('/i/') === 0) return 'https://img.come100.com' + p.slice(2);
+            if (p.indexOf('/c/') === 0) return 'https://connect.come100.com' + p.slice(2);
+          }
+          return 'https://' + h + p;
+        } catch (e) { return ''; }
+      }
+      function swap() {
+        var n = 0;
+        document.querySelectorAll('img').forEach(function(img) {
+          if (img.dataset.mxmLocal) return;
+          var ds = img.getAttribute('data-src'), s = img.getAttribute('src');
+          var k = ds ? canon(ds) : (s && s.indexOf('data:') !== 0 ? canon(s) : '');
+          var loc = k && map[k];
+          if (!loc) return;
+          img.dataset.mxmLocal = '1';
+          img.dataset.mxmOrig = ds || s;
+          img.addEventListener('error', function once() {
+            img.removeEventListener('error', once, true);
+            if (img.src.indexOf('appassets.androidplatform.net') >= 0) img.src = img.dataset.mxmOrig;
+          }, true);
+          if (ds) img.setAttribute('data-src', loc); else img.src = loc;
+          n++;
+        });
+        window.__mxmLocalImgs = (window.__mxmLocalImgs || 0) + n;
+      }
+      if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', swap); else swap();
+      window.addEventListener('load', swap);
+    }).catch(function() {});
+    // 没网时网站显示的「离线阅读」页：已在 App 书架就改开 App 的离线阅读器
+    document.addEventListener('DOMContentLoaded', function() {
+      if (document.title === '离线阅读' && document.getElementById('hdSub') && !document.getElementById('readerScroll')) {
+        window.mxmNativeCall('openOffline', { slug: _slug, r2: _r2 });
+      }
+    });
+  }
   // Spoof matchMedia so offline download UI shows in App
   var _om = window.matchMedia ? window.matchMedia.bind(window) : null;
   window.matchMedia = function(q) {
@@ -273,6 +385,10 @@ Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   _savedLineHost = await _readLineHost();
   _savedOkHost = await _readOkHost();
+  await _initOffline();
+  if (_kTestBuild) {
+    await InAppWebViewController.setWebContentsDebuggingEnabled(true);
+  }
   SystemChrome.setSystemUIOverlayStyle(const SystemUiOverlayStyle(
     statusBarColor: Colors.transparent,
     statusBarIconBrightness: Brightness.light,
@@ -290,7 +406,7 @@ class MangaApp extends StatelessWidget {
       title: '漫小猫',
       debugShowCheckedModeBanner: false,
       theme: ThemeData.dark().copyWith(
-        scaffoldBackgroundColor: const Color(0xFF0f0f23),
+        scaffoldBackgroundColor: const Color(0xFF0d0d14),
         colorScheme: const ColorScheme.dark(
           primary: Color(0xFF7c6af7),
           surface: Color(0xFF141428),
@@ -337,6 +453,12 @@ class _MainPageState extends State<MainPage> {
   List<String> _offlineLibHosts = const [];
   int _offlineLibIdx = 0;
   bool _measuring = false;
+  // 2.4.0：网页载入中显示跟网站一样的深色底＋转圈（不再白屏）
+  bool _covering = true;
+  Timer? _coverTimer;
+  Timer? _pushTimer;
+  DateTime? _lastGrantCheck;
+  bool _checkingGrants = false;
   DateTime? _lastMeasure;
 
   String get _currentBase => (_lineHost != null && _domainIdx == 0)
@@ -398,6 +520,8 @@ class _MainPageState extends State<MainPage> {
   @override
   void dispose() {
     _loadTimer?.cancel();
+    _pushTimer?.cancel();
+    _coverTimer?.cancel();
     _ptr?.dispose();
     super.dispose();
   }
@@ -517,6 +641,17 @@ class _MainPageState extends State<MainPage> {
   // 没网时打开离线书架：回到最后一次成功打开的网站（离线章节就存在那里），
   // 由网站的 Service Worker 显示离线书架；这次载入不计时、也不切换备援网域。
   // 依序试：最后成功的网站 → 线路2 → 线路1 → 其他备援网域，哪个有离线书架就用哪个。
+  void _openNativeLibrary([String? key]) {
+    _loadTimer?.cancel();
+    _attempt++;
+    _openingOfflineLib = false;
+    _ctrl?.loadUrl(
+      urlRequest: URLRequest(
+          url: WebUri(key == null ? _offlineUiUrl : '$_offlineUiUrl#r=${Uri.encodeComponent(key)}')),
+    );
+  }
+
+  // 旧版（浏览器）缓存：搬家完成前还可以从这里看
   void _openOfflineLibrary() {
     _loadTimer?.cancel();
     _attempt++;
@@ -537,6 +672,151 @@ class _MainPageState extends State<MainPage> {
     _ctrl?.loadUrl(
       urlRequest: URLRequest(url: WebUri('https://${_offlineLibHosts[i]}/user/library.php')),
     );
+  }
+
+  void _showCover() {
+    _coverTimer?.cancel();
+    // 最多遮 12 秒：就算网页一直没回应，也让使用者看得到网页本身的状态
+    _coverTimer = Timer(const Duration(seconds: 12), _hideCover);
+    if (!_covering && mounted) setState(() => _covering = true);
+  }
+
+  void _hideCover() {
+    _coverTimer?.cancel();
+    if (_covering && mounted) setState(() => _covering = false);
+  }
+
+  // ── 2.4.0：网站 / 离线书架页面呼叫 App ──
+  Future<dynamic> _onNative(List<dynamic> args) async {
+    try {
+      final a = (args.isNotEmpty && args[0] is Map) ? Map<String, dynamic>.from(args[0] as Map) : <String, dynamic>{};
+      final page = await _ctrl?.getUrl();
+      final host = page?.host.toLowerCase() ?? '';
+      final fromSite = _isMangaHostName(host);
+      final fromUi = host == kAssetHost;
+      if (!fromSite && !fromUi) return {'ok': false, 'error': 'origin'};
+      switch (a['op']) {
+        case 'info':
+          return {'ok': true, 'v': 1, 'count': _store.chapters.length, 'bytes': _store.totalBytes};
+        case 'dlq':
+          if (!fromSite) return {'ok': false};
+          return await _dl.message(Map<String, dynamic>.from(a['msg'] as Map? ?? {}), host);
+        case 'meta':
+          return {'ok': true, 'meta': _store.siteMeta(), 'bytes': _store.totalBytes, 'legacyCount': _store.legacyCount};
+        case 'map':
+          return {'ok': true, 'map': _store.localMap('${a['slug']}', '${a['r2']}')};
+        case 'lib':
+          return _store.libraryView();
+        case 'chapter':
+          return _store.chapterView('${a['key']}');
+        case 'read':
+          return {'ok': true};
+        case 'delete':
+          final keys = ((a['keys'] as List?) ?? const []).map((e) => '$e').toList();
+          return {'ok': true, 'removed': await _store.deleteKeys(keys)};
+        case 'deleteManga':
+          final slug = '${a['slug']}';
+          final keys = _store.chapters.entries
+              .where((e) => (e.value as Map)['slug'] == slug)
+              .map((e) => e.key)
+              .toList();
+          return {'ok': true, 'removed': await _store.deleteKeys(keys)};
+        case 'clearAll':
+          await _store.clearAll();
+          return {'ok': true};
+        case 'openOffline':
+          final key = chapterKeyOf('${a['slug']}', '${a['r2']}');
+          if (!_store.has(key)) return {'ok': false};
+          _openNativeLibrary(key);
+          return {'ok': true};
+        case 'migrate':
+          if (!fromSite) return {'ok': false};
+          final entries = ((a['entries'] as List?) ?? const []).whereType<Map>().toList();
+          final done = <String>[];
+          final todo = <Map>[];
+          for (final e in entries) {
+            final k = chapterKeyOf('${e['slug']}', '${e['r2']}');
+            if (_store.has(k)) {
+              done.add('${e['oldKey'] ?? ''}');
+            } else {
+              todo.add(e);
+            }
+          }
+          await _store.setLegacyCount(todo.length);
+          if (todo.isNotEmpty) await _dl.add(todo, host, migrate: true);
+          return {'ok': true, 'done': done};
+        case 'check':
+          if (fromSite) unawaited(_checkGrants(host, force: true));
+          return {'ok': true};
+      }
+      return {'ok': false, 'error': 'op'};
+    } catch (e) {
+      return {'ok': false, 'error': '$e'};
+    }
+  }
+
+  // 缓存进度推给目前的网页（最多每 0.3 秒一次）
+  void _schedulePush() {
+    if (_pushTimer != null) return;
+    _pushTimer = Timer(const Duration(milliseconds: 300), () async {
+      _pushTimer = null;
+      final u = await _ctrl?.getUrl();
+      if (u == null || !_isMangaHostName(u.host)) return;
+      final js = 'window.mxmNativeDlqEvent&&window.mxmNativeDlqEvent(${jsonEncode(_dl.snapshot())})';
+      try {
+        await _ctrl?.evaluateJavascript(source: js);
+      } catch (_) {}
+    });
+  }
+
+  // 连网时重新验证「靠 VIP / 限时免费」缓存的章节还能不能看（续费、购买、到期、换账号）
+  void _maybeCheckGrants(String host, String path) {
+    final force = RegExp(r'/(vip|store|topup|login|logout|pay|settings)').hasMatch(path);
+    final last = _lastGrantCheck;
+    if (!force && last != null && DateTime.now().difference(last) < const Duration(minutes: 10)) return;
+    unawaited(_checkGrants(host));
+  }
+
+  Future<void> _checkGrants(String host, {bool force = false}) async {
+    if (_checkingGrants) return;
+    final keys = _store.chapters.entries.where((e) {
+      final g = ((e.value as Map)['grants'] as List?) ?? const [];
+      return !g.any((x) => x is Map && (x['t'] == 'free' || x['t'] == 'purchased'));
+    }).map((e) {
+      final c = e.value as Map;
+      return {'slug': c['slug'], 'r2': c['r2']};
+    }).toList();
+    _lastGrantCheck = DateTime.now();
+    if (keys.isEmpty) return;
+    _checkingGrants = true;
+    try {
+      final r = await http.post(
+        Uri.https(host, '/api/offline_access.php'),
+        headers: {
+          'User-Agent': _webUa,
+          'Content-Type': 'application/json',
+          'X-MXM': '1',
+          'Cookie': await _cookieHeader(host),
+        },
+        body: jsonEncode({'chapters': keys.take(500).toList()}),
+      ).timeout(const Duration(seconds: 15));
+      if (r.statusCode != 200) return;
+      final d = jsonDecode(utf8.decode(r.bodyBytes));
+      if (d is! Map || d['ok'] != true) return;
+      final grants = <String, List>{};
+      (d['grants'] as Map? ?? {}).forEach((k, v) {
+        if (v is List) grants['$k'] = v;
+      });
+      await _store.applyCheck(
+        uid: (d['uid'] as num?)?.toInt() ?? 0,
+        vipExp: (d['vipExp'] as num?)?.toInt() ?? 0,
+        serverNow: (d['now'] as num?)?.toInt() ?? 0,
+        grants: grants,
+      );
+    } catch (_) {
+    } finally {
+      _checkingGrants = false;
+    }
   }
 
   @override
@@ -577,31 +857,39 @@ class _MainPageState extends State<MainPage> {
                   mediaPlaybackRequiresUserGesture: false,
                   allowFileAccess: true,
                   cacheMode: CacheMode.LOAD_DEFAULT,
-                  userAgent:
-                      'Mozilla/5.0 (Linux; Android 12; Mobile) '
-                      'AppleWebKit/537.36 (KHTML, like Gecko) '
-                      'Chrome/120.0.0.0 Mobile Safari/537.36 '
-                      // The server intentionally gates manga.go-now.uk to the
-                      // official app. Keep this marker in every WebView
-                      // request so the app remains on its APK-only domain
-                      // instead of being redirected and losing its session.
-                      '$_appUaTag',
+                  // The server intentionally gates manga.go-now.uk to the
+                  // official app. Keep this marker in every WebView
+                  // request so the app remains on its APK-only domain
+                  // instead of being redirected and losing its session.
+                  userAgent: _webUa,
+                  // 网页还没画出来之前不要白底
+                  transparentBackground: true,
+                  // 2.4.0：离线书架的页面和图片从手机里读（https://appassets.androidplatform.net/offline/…）
+                  webViewAssetLoader: WebViewAssetLoader(pathHandlers: [
+                    InternalStoragePathHandler(path: '/offline/', directory: _offlineRoot),
+                  ]),
                 ),
                 onWebViewCreated: (c) {
                   _ctrl = c;
+                  c.addJavaScriptHandler(handlerName: 'mxmNative', callback: _onNative);
+                  _dl.onChange = (_) => _schedulePush();
                   // initialUrlRequest's load isn't routed through _loadUrl,
                   // so arm the same bounded timeout for it manually.
                   _armTimeout(Uri.parse(_tabUrl(0)));
                 },
                 onLoadStart: (c, url) {
                   _failedUrl = null;
+                  _showCover();
                   setState(() => _progress = 0.05);
                 },
+                // 新页面已经画出第一个画面：拿掉载入遮罩
+                onPageCommitVisible: (c, url) => _hideCover(),
                 onProgressChanged: (c, p) {
                   setState(() => _progress = p / 100);
                   if (p == 100) _ptr?.endRefreshing();
                 },
                 onLoadStop: (c, url) {
+                  _hideCover();
                   // 载入失败的页面也会走到这里：不要取消下一个网址的计时，也不要当成成功
                   if (url != null && _failedUrl != null && url.toString() == _failedUrl) {
                     _ptr?.endRefreshing();
@@ -619,6 +907,9 @@ class _MainPageState extends State<MainPage> {
                       _writeLineHost(null);
                     }
                     if (!url.path.endsWith('/user/library.php')) _openingOfflineLib = false;
+                    // 连上网了：继续没做完的缓存、必要时重新验证阅读权限
+                    _dl.resume();
+                    _maybeCheckGrants(h, url.path);
                   }
                   _ptr?.endRefreshing();
                   _updateReaderState(url);
@@ -631,6 +922,19 @@ class _MainPageState extends State<MainPage> {
                   _maybeMeasureLines();
                 },
                 onReceivedError: (c, request, error) {
+                  // 2.4.0：没网时点开已在 App 书架的章节 → 直接用 App 的离线阅读器
+                  if ((request.isForMainFrame ?? true) &&
+                      _isMangaHost(request.url) &&
+                      _isReaderUrl(request.url)) {
+                    final seg = request.url.pathSegments;
+                    if (seg.length >= 3) {
+                      final key = chapterKeyOf(seg[1], seg[2]);
+                      if (_store.has(key)) {
+                        _openNativeLibrary(key);
+                        return;
+                      }
+                    }
+                  }
                   // Only fail over on the main page request, not a broken
                   // sub-resource (image/script) — and only for genuine
                   // connectivity errors (DNS/timeout/unreachable), which is
@@ -691,6 +995,10 @@ class _MainPageState extends State<MainPage> {
                     return NavigationActionPolicy.CANCEL;
                   }
                   if (url == 'app://offline-library') {
+                    _openNativeLibrary();
+                    return NavigationActionPolicy.CANCEL;
+                  }
+                  if (url == 'app://legacy-library') {
                     _openOfflineLibrary();
                     return NavigationActionPolicy.CANCEL;
                   }
@@ -705,6 +1013,19 @@ class _MainPageState extends State<MainPage> {
                   // Everything else: allow (system handles tel: mailto: etc.)
                   return NavigationActionPolicy.ALLOW;
                 },
+              ),
+              Positioned.fill(
+                child: IgnorePointer(
+                  ignoring: !_covering,
+                  child: AnimatedOpacity(
+                    opacity: _covering ? 1 : 0,
+                    duration: const Duration(milliseconds: 180),
+                    child: const ColoredBox(
+                      color: Color(0xFF0d0d14),
+                      child: Center(child: MxmLoading()),
+                    ),
+                  ),
+                ),
               ),
               if (_progress < 1.0)
                 LinearProgressIndicator(
@@ -731,4 +1052,63 @@ class _MainPageState extends State<MainPage> {
       ),
     );
   }
+}
+
+
+/// 跟网站阅读页一样的载入动画：8 个点排成一圈、一格一格转（0.96 秒一圈）
+class MxmLoading extends StatefulWidget {
+  const MxmLoading({super.key});
+  @override
+  State<MxmLoading> createState() => _MxmLoadingState();
+}
+
+class _MxmLoadingState extends State<MxmLoading> with SingleTickerProviderStateMixin {
+  late final AnimationController _c =
+      AnimationController(vsync: this, duration: const Duration(milliseconds: 960))..repeat();
+
+  @override
+  void dispose() {
+    _c.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        SizedBox(
+          width: 56,
+          height: 56,
+          child: AnimatedBuilder(
+            animation: _c,
+            builder: (_, __) => CustomPaint(painter: _DotsPainter((_c.value * 8).floor() % 8)),
+          ),
+        ),
+        const SizedBox(height: 18),
+        const Text('载入中…',
+            style: TextStyle(color: Color(0xFFa9a9ba), fontSize: 13, decoration: TextDecoration.none)),
+      ],
+    );
+  }
+}
+
+class _DotsPainter extends CustomPainter {
+  _DotsPainter(this.step);
+  final int step;
+  static const _alpha = [1.0, .85, .7, .55, .42, .3, .2, .12];
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final c = size.center(Offset.zero);
+    for (var i = 0; i < 8; i++) {
+      // 第 i 个点在上方逆时针第 i 格；整圈每一步顺时针转 45 度
+      final ang = -math.pi / 2 - i * math.pi / 4 + step * math.pi / 4;
+      final p = c + Offset(math.cos(ang), math.sin(ang)) * 20;
+      canvas.drawCircle(p, 4, Paint()..color = const Color(0xFFa89af8).withOpacity(_alpha[i]));
+    }
+  }
+
+  @override
+  bool shouldRepaint(_DotsPainter old) => old.step != step;
 }
