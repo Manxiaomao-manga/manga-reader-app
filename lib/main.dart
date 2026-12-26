@@ -462,6 +462,9 @@ class _MainPageState extends State<MainPage> with WidgetsBindingObserver {
   // 2.4.0：改成记住所有载入失败的网址（失败的「载入结束」讯号可能晚到，
   // 晚于下一页已开始载入；只记一个会被清掉，误当成功 → 记错网站、离开没网模式）
   final Set<String> _failedUrls = {};
+  // 已显示「没有网络」页或 App 离线书架后，在下一次真正开始载入网站之前，
+  // 网站送来的「载入结束」都是之前失败那一页晚到的讯号，一律不算成功
+  bool _ignoreSiteStops = false;
   List<String> _offlineLibHosts = const [];
   int _offlineLibIdx = 0;
   bool _measuring = false;
@@ -508,7 +511,10 @@ class _MainPageState extends State<MainPage> with WidgetsBindingObserver {
     if (_isReaderUrl(uri)) return;
     final myAttempt = ++_attempt;
     _loadTimer = Timer(const Duration(seconds: 8), () {
-      if (myAttempt == _attempt) _failoverTo(uri);
+      if (myAttempt == _attempt) {
+        _failedUrls.add(uri.toString()); // 卡住没回应也算失败
+        _failoverTo(uri);
+      }
     });
   }
 
@@ -578,6 +584,7 @@ class _MainPageState extends State<MainPage> with WidgetsBindingObserver {
       }
       _pendingLineReset = false;
       _domainIdx = 0;
+      _ignoreSiteStops = true;
       _ctrl?.loadData(data: _offlineHtml, mimeType: 'text/html', encoding: 'utf8');
       return;
     }
@@ -674,6 +681,7 @@ class _MainPageState extends State<MainPage> with WidgetsBindingObserver {
   // 依序试：最后成功的网站 → 线路2 → 线路1 → 其他备援网域，哪个有离线书架就用哪个。
   void _openNativeLibrary([String? key]) {
     _offlineMode = true;
+    _ignoreSiteStops = true;
     _loadTimer?.cancel();
     _attempt++;
     _openingOfflineLib = false;
@@ -923,6 +931,7 @@ class _MainPageState extends State<MainPage> with WidgetsBindingObserver {
                 onLoadStart: (c, url) {
                   // 同一个网址重新载入：之前的失败不算了
                   if (url != null) _failedUrls.remove(url.toString());
+                  if (url != null && _isMangaHost(url)) _ignoreSiteStops = false;
                   _showCover();
                   setState(() => _progress = 0.05);
                 },
@@ -935,7 +944,8 @@ class _MainPageState extends State<MainPage> with WidgetsBindingObserver {
                 onLoadStop: (c, url) {
                   _hideCover();
                   // 载入失败的页面也会走到这里：不要取消下一个网址的计时，也不要当成成功
-                  if (url != null && _failedUrls.remove(url.toString())) {
+                  if (url != null && (_failedUrls.remove(url.toString()) ||
+                      (_ignoreSiteStops && _isMangaHost(url)))) {
                     _ptr?.endRefreshing();
                     return;
                   }
