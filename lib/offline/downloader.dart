@@ -306,8 +306,9 @@ class OfflineDownloader {
       rethrow;
     }
     if (r.statusCode != 200) throw _JobFailed('取得清单失败（${r.statusCode}）');
-    final serverNow = HttpDate.tryParseDate(r.headers['date'] ?? '');
-    if (serverNow != null) store.seeTime(serverNow.millisecondsSinceEpoch);
+    try {
+      store.seeTime(HttpDate.parse(r.headers['date'] ?? '').millisecondsSinceEpoch);
+    } catch (_) {}
     Map data;
     try {
       data = jsonDecode(utf8.decode(r.bodyBytes)) as Map;
