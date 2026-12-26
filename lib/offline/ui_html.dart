@@ -34,6 +34,13 @@ body{background:#0f0f23;color:#f0eef8;font-family:-apple-system,BlinkMacSystemFo
 #reader img{display:block;width:100%;height:auto;min-height:40px;background:#111}
 .rnav{display:flex;gap:.6rem;justify-content:center;padding:1rem}
 .msg{padding:3rem 1.5rem;text-align:center;color:#c9c5e0;line-height:1.8}
+/* 阅读时全屏：顶栏平常收起，点一下画面才出现（跟网站阅读页一样） */
+body.rd{padding-bottom:0}
+body.rd .top{position:fixed;left:0;right:0;top:0;transform:translateY(-100%);transition:transform .2s;background:rgba(20,20,40,.96)}
+body.rd.ui .top{transform:none}
+body.rd .rbar{position:fixed;left:0;right:0;bottom:0;z-index:5;display:flex;gap:.6rem;justify-content:center;padding:.7rem;background:rgba(20,20,40,.96);border-top:1px solid #26264a;transform:translateY(100%);transition:transform .2s}
+body.rd.ui .rbar{transform:none}
+.rbar{display:none}
 </style></head>
 <body>
 <div id="app"><div class="empty"><b>📚</b>正在读取离线书架…</div></div>
@@ -50,7 +57,9 @@ var readyP=new Promise(function(res){
 function call(op,a){return readyP.then(function(){var o=a||{};o.op=op;return window.flutter_inappwebview.callHandler('mxmNative',o);});}
 var openSlug=sessionStorage.getItem('mxmOpenSlug')||'';
 function top(title,right){return '<div class="top"><h1>'+title+'</h1>'+(right||'')+'</div>';}
+function setRd(on){document.body.classList.toggle('rd',on);document.body.classList.remove('ui');call('readerMode',{on:on});}
 function showLib(){
+  setRd(false);
   document.title='离线书架';
   call('lib').then(function(d){
     d=d||{};var ms=d.mangas||[];
@@ -75,12 +84,13 @@ function showLib(){
 function showReader(key){
   call('chapter',{key:key}).then(function(d){
     d=d||{};
-    if(!d.ok){app.innerHTML=top('离线阅读','<a class="btn gray" href="#">← 书架</a>')+'<div class="msg">'+(d.locked?'🔒 ':'')+esc(d.msg||'打不开这一话')+'</div>';return;}
+    if(!d.ok){setRd(false);app.innerHTML=top('离线阅读','<a class="btn gray" href="#">← 书架</a>')+'<div class="msg">'+(d.locked?'🔒 ':'')+esc(d.msg||'打不开这一话')+'</div>';return;}
     document.title=d.name;
     var nav='<div class="rnav">'+(d.prev?'<a class="btn gray" href="#r='+encodeURIComponent(d.prev)+'">← 上一话</a>':'')+'<a class="btn gray" href="#">书架</a>'+(d.next?'<a class="btn" href="#r='+encodeURIComponent(d.next)+'">下一话 →</a>':'')+'</div>';
     var h=top(esc(d.title)+' · '+esc(d.name),'<a class="btn gray" href="#">← 书架</a>')+'<div id="reader">';
     d.images.forEach(function(u,i){h+='<img src="'+esc(u)+'" alt="p'+(i+1)+'"'+(i>2?' loading="lazy"':'')+'>';});
-    app.innerHTML=h+'</div>'+nav;window.scrollTo(0,0);
+    var bar='<div class="rbar">'+(d.prev?'<a class="btn gray" href="#r='+encodeURIComponent(d.prev)+'">← 上一话</a>':'')+'<a class="btn gray" href="#">书架</a>'+(d.next?'<a class="btn" href="#r='+encodeURIComponent(d.next)+'">下一话 →</a>':'')+'</div>';
+    app.innerHTML=h+'</div>'+nav+bar;setRd(true);window.scrollTo(0,0);
     call('read',{key:key});
   });
 }
@@ -93,6 +103,9 @@ app.addEventListener('click',function(e){
   if(t.hasAttribute('data-tog')){var g=t.closest('.mg');g.classList.toggle('open');openSlug=g.classList.contains('open')?g.getAttribute('data-slug'):'';sessionStorage.setItem('mxmOpenSlug',openSlug);}
 });
 window.addEventListener('hashchange',route);
+// 阅读时点画面＝显示/收起顶栏和上一话/下一话；往下滑自动收起
+app.addEventListener('click',function(e){if(!document.body.classList.contains('rd'))return;if(e.target.closest('a,button'))return;if(e.target.closest('#reader'))document.body.classList.toggle('ui');});
+var lastY=0;window.addEventListener('scroll',function(){var y=window.scrollY;if(document.body.classList.contains('rd')&&y>lastY+30)document.body.classList.remove('ui');if(Math.abs(y-lastY)>30)lastY=y;},{passive:true});
 route();
 })();
 </script>

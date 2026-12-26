@@ -524,7 +524,10 @@ class _MainPageState extends State<MainPage> with WidgetsBindingObserver {
   }
 
   void _updateReaderState(Uri? url) {
-    final isReader = url != null && _readerPathRe.hasMatch(url.path);
+    // App 离线阅读器（#r=…）也算阅读页：一样隐藏底部 4 个按钮（2.4.0）
+    final isReader = url != null &&
+        (_readerPathRe.hasMatch(url.path) ||
+            (url.host == 'appassets.androidplatform.net' && url.fragment.startsWith('r=')));
     if (isReader != _isReaderPage) {
       setState(() => _isReaderPage = isReader);
     }
@@ -761,6 +764,13 @@ class _MainPageState extends State<MainPage> with WidgetsBindingObserver {
         case 'chapter':
           return _store.chapterView('${a['key']}');
         case 'read':
+          return {'ok': true};
+        case 'readerMode':
+          // 离线阅读器进出时告诉 App（换 #r= 不一定有网址变化通知）
+          if (host == 'appassets.androidplatform.net') {
+            final on = a['on'] == true;
+            if (on != _isReaderPage && mounted) setState(() => _isReaderPage = on);
+          }
           return {'ok': true};
         case 'delete':
           final keys = ((a['keys'] as List?) ?? const []).map((e) => '$e').toList();
