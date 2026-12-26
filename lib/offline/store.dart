@@ -131,8 +131,11 @@ class OfflineStore {
 
   /// 这一话现在能不能看；不能看时回传原因
   String? lockReason(Map<String, dynamic> ch) {
-    final grants = (ch['grants'] as List?) ?? const [];
-    if (grants.isEmpty) return null; // 旧资料：当作可看
+    final raw = ch['grants'];
+    if (raw == null) return null; // 没有权限资料的旧资料：当作可看
+    final grants = raw as List;
+    // 服务器验证过、回空阵列＝现在没有任何方式可看（2026-12-26 修：原本当成旧资料放行）
+    if (grants.isEmpty) return 'none';
     final t = now();
     final uid = (ch['uid'] as num?)?.toInt() ?? 0;
     var hadVip = false, hadUntil = false;
@@ -152,7 +155,8 @@ class OfflineStore {
           break;
       }
     }
-    if (hadVip) return 'vip';
+    // 没登录（或登出）时验证的：不知道是谁，靠 VIP 的先锁住，请他登录
+    if (hadVip) return uid > 0 ? 'vip' : 'none';
     if (hadUntil) return 'until';
     return 'none';
   }

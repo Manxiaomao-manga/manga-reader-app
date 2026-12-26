@@ -154,4 +154,25 @@ void main() {
     expect(v['next'], 'a|3');
     expect((v['images'] as List).first, startsWith('https://appassets.androidplatform.net/offline/c/'));
   });
+
+  test('服务器验证后回空阵列＝锁住；没有 grants 的旧资料才放行', () async {
+    final s = mk();
+    await s.load();
+    expect(s.lockReason(ch([])), 'none');
+    final legacy = ch([{'t': 'free'}])..remove('grants');
+    expect(s.lockReason(legacy), isNull);
+  });
+
+  test('VIP 到期后服务器仍标 vip → 锁住；续费后解锁；登出时锁住', () async {
+    final s = mk();
+    await s.load();
+    await s.putChapter('a|1', ch([{'t': 'vip'}]));
+    final t = now.millisecondsSinceEpoch;
+    await s.applyCheck(uid: 7, vipExp: t - 86400000, serverNow: t, grants: {'a|1': [{'t': 'vip'}]});
+    expect(s.lockReason(Map<String, dynamic>.from(s.chapters['a|1'])), 'vip');
+    await s.applyCheck(uid: 7, vipExp: t + 86400000, serverNow: t, grants: {'a|1': [{'t': 'vip'}]});
+    expect(s.lockReason(Map<String, dynamic>.from(s.chapters['a|1'])), isNull);
+    await s.applyCheck(uid: 0, vipExp: 0, serverNow: t, grants: {'a|1': [{'t': 'vip'}]});
+    expect(s.lockReason(Map<String, dynamic>.from(s.chapters['a|1'])), 'none');
+  });
 }
