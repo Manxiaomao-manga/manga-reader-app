@@ -15,11 +15,23 @@ import 'package:http/http.dart' as http;
 import 'store.dart';
 
 typedef CookieProvider = Future<String> Function(String host);
+typedef FreeSpace = Future<int?> Function();
+
+/// 每话大小不知道时的估计值（一话约 60 张 × 200KB）
+const kGuessChapterBytes = 12 * 1024 * 1024;
+/// 手机至少要留这么多空间给系统和其他 App
+const kReserveBytes = 300 * 1024 * 1024;
+
+String fmtBytes(int b) => b >= 1024 * 1024 * 1024
+    ? '${(b / 1024 / 1024 / 1024).toStringAsFixed(1)} GB'
+    : '${(b / 1024 / 1024).toStringAsFixed(0)} MB';
 
 class DlqNetworkDown implements Exception {
   @override
   String toString() => '网络中断';
 }
+
+class _BgPaused implements Exception {}
 
 class _JobFailed implements Exception {
   _JobFailed(this.msg);
@@ -37,7 +49,11 @@ class OfflineDownloader {
     this.concurrency = 4,
     this.retryDelay = const Duration(seconds: 1),
     this.allowedHosts = const {},
+    this.freeSpace,
   }) : _clientFactory = clientFactory ?? http.Client.new;
+
+  /// 查手机剩余空间（null = 查不到，就不检查）
+  final FreeSpace? freeSpace;
 
   final OfflineStore store;
   final String userAgent;
@@ -55,6 +71,8 @@ class OfflineDownloader {
   bool _running = false;
   bool _cancel = false;
   bool paused = false; // 没网暂停，连上网后 resume()
+  bool bgPaused = false; // App 切到背景：暂停，回到 App 自动继续
+  bool get _stop => _cancel || bgPaused;
   Map<String, dynamic>? _cur;
 
   File get _queueFile => File('${store.root.path}/queue.json');
@@ -102,7 +120,7 @@ class OfflineDownloader {
       case 'DLQ_ADD':
         return add((msg['jobs'] as List? ?? const []).whereType<Map>().toList(), host);
       case 'DLQ_STATE':
-        return {'ok': true, 'jobs': snapshot(), 'running': _running};
+        return {'ok': true, 'jobs': snapshot(), 'running': _running, 'bgPaused': bgPaused};
       case 'DLQ_PING':
         resume();
         return {'ok': true};
@@ -132,6 +150,20 @@ class OfflineDownloader {
         return {'ok': false, 'busy': true, 'title': busy['mangaTitle'] ?? ''};
       }
     }
+    if (!migrate && freeSpace != null) {
+      final need = list.fold<int>(0, (s, j) => s + _jobBytes(j)) +
+          jobs.where((j) => _active(j) && j['mig'] != true).fold<int>(0, (s, j) => s + _jobBytes(j));
+      final free = await freeSpace!();
+      if (free != null && free - kReserveBytes < need) {
+        return {
+          'ok': false,
+          'nospace': true,
+          'need': need,
+          'free': free,
+          'msg': '手机空间不够：这次约需 ${fmtBytes(need)}，手机只剩 ${fmtBytes(free)}（要留 ${fmtBytes(kReserveBytes)} 给系统）。请先清理手机空间或少选几话。',
+        };
+      }
+    }
     var seq = jobs.fold<int>(0, (m, j) => ((j['seq'] as num?)?.toInt() ?? 0) > m ? (j['seq'] as num).toInt() : m);
     var n = 0;
     final fresh = <Map<String, dynamic>>[];
@@ -156,6 +188,7 @@ class OfflineDownloader {
         'mangaTitle': '${j['mangaTitle'] ?? ''}',
         'cover': '${j['cover'] ?? ''}',
         'order': (j['order'] is num) ? (j['order'] as num).toInt() : 0,
+        'bytes': (j['bytes'] is num) ? (j['bytes'] as num).toInt() : 0,
         'host': host,
         'status': 'queued',
         'got': 0,
@@ -207,8 +240,25 @@ class OfflineDownloader {
     } catch (_) {}
   }
 
+  /// App 切到背景：做完手上这张图就停，工作改回排队
+  void pauseForBackground() {
+    bgPaused = true;
+  }
+
+  /// 回到 App：自动继续
+  void resumeForeground() {
+    bgPaused = false;
+    resume();
+  }
+
+  static int _jobBytes(Map j) {
+    final b = (j['bytes'] is num) ? (j['bytes'] as num).toInt() : 0;
+    return b > 0 ? b : kGuessChapterBytes;
+  }
+
   /// 有排队的就开始做（已经在做就不重复）
   void resume() {
+    if (bgPaused) return;
     paused = false;
     if (_running) return;
     if (!jobs.any((j) => j['status'] == 'queued')) return;
@@ -228,7 +278,7 @@ class OfflineDownloader {
   Future<void> _loop() async {
     final client = _clientFactory();
     try {
-      while (!paused) {
+      while (!paused && !bgPaused) {
         final i = jobs.indexWhere((j) => j['status'] == 'queued');
         if (i < 0) break;
         final job = jobs[i];
@@ -245,6 +295,9 @@ class OfflineDownloader {
           if (_cancel) continue;
           job['status'] = 'queued';
           paused = true;
+        } on _BgPaused {
+          if (_cancel) continue;
+          job['status'] = 'queued';
         } on _JobFailed catch (e) {
           if (_cancel) continue;
           job['status'] = 'failed';
@@ -320,6 +373,23 @@ class OfflineDownloader {
     final urls = ((data['images'] as List?) ?? const []).map((e) => '$e').toList();
     if (urls.isEmpty) throw _JobFailed('暂无图片');
     if (!urls.every(isAllowedImageHost)) throw _JobFailed('图片网址不正确');
+    if (freeSpace != null) {
+      final need = (data['bytes'] is num && (data['bytes'] as num) > 0)
+          ? (data['bytes'] as num).toInt()
+          : urls.length * 200 * 1024;
+      final free = await freeSpace!();
+      if (free != null && free - kReserveBytes < need) {
+        final msg = '手机空间不够（只剩 ${fmtBytes(free)}）';
+        // 后面排队的也不做了，免得把手机塞满
+        for (final j in jobs) {
+          if (j != job && j['status'] == 'queued' && j['mig'] != true) {
+            j['status'] = 'failed';
+            j['err'] = msg;
+          }
+        }
+        throw _JobFailed(msg);
+      }
+    }
     job['total'] = urls.length;
     job['got'] = 0;
     _emit();
@@ -335,7 +405,7 @@ class OfflineDownloader {
     var lastEmit = DateTime.now();
 
     Future<void> worker() async {
-      while (fatal == null && !_cancel) {
+      while (fatal == null && !_stop) {
         final i = next++;
         if (i >= urls.length) return;
         try {
@@ -357,6 +427,7 @@ class OfflineDownloader {
       if (!store.has(key)) await _removeChapterFiles(key);
       return;
     }
+    if (bgPaused) throw _BgPaused(); // 已下载的图保留，回来接着做
     if (fatal != null) {
       if (_isNetErr(fatal!)) throw DlqNetworkDown();
       if (fatal is FileSystemException) throw _JobFailed(_shortErr(fatal!));
@@ -409,6 +480,7 @@ class OfflineDownloader {
     Object? last;
     for (var attempt = 0; attempt < 3; attempt++) {
       if (_cancel) throw _JobFailed('已取消');
+      if (attempt > 0 && bgPaused) throw _BgPaused();
       if (attempt > 0) await Future<void>.delayed(retryDelay * attempt);
       try {
         final r = await client

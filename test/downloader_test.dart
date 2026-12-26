@@ -279,4 +279,82 @@ void main() {
     await d.message({'type': 'DLQ_ACK', 'ids': [j['id']]}, host);
     expect(d.jobs, isEmpty);
   });
+
+  test('手机空间不够：不开始，告诉使用者需要多少', () async {
+    final d = OfflineDownloader(
+      store: store,
+      userAgent: 'UA',
+      cookieFor: (h) async => '',
+      freeSpace: () async => 400 * 1024 * 1024, // 只剩 400MB（要留 300MB）
+      clientFactory: () => MockClient((r) async => http.Response('', 500)),
+    );
+    final j = job('m', '1')..['bytes'] = 150 * 1024 * 1024;
+    final r = await d.add([j], host);
+    expect(r['ok'], false);
+    expect(r['nospace'], true);
+    expect('${r['msg']}', contains('手机空间不够'));
+    expect(d.jobs, isEmpty);
+    // 小的可以
+    final small = job('m', '2')..['bytes'] = 20 * 1024 * 1024;
+    expect((await d.add([small], host))['ok'], true);
+  });
+
+  test('下载中空间变不够：这话和后面排队的都停下并说明', () async {
+    var free = 2000 * 1024 * 1024;
+    listBody['bytes'] = 500 * 1024 * 1024;
+    final d = OfflineDownloader(
+      store: store,
+      userAgent: 'UA',
+      cookieFor: (h) async => '',
+      retryDelay: Duration.zero,
+      freeSpace: () async => free,
+      clientFactory: () => MockClient((r) async {
+        if (r.url.path == '/reader.php') return http.Response(jsonEncode(listBody), 200);
+        return imageHandler(r);
+      }),
+    );
+    await d.add([job('m', '1'), job('m', '2')], host);
+    free = 600 * 1024 * 1024; // 别的 App 吃掉空间
+    await d.idle();
+    expect(d.jobs.every((j) => j['status'] == 'failed'), true);
+    expect('${d.jobs.first['err']}', contains('手机空间不够'));
+    expect(store.has('m|1'), false);
+  });
+
+  test('切到别的 App 暂停，回来接着做，已下载的不重抓', () async {
+    final hold = Completer<void>();
+    var calls = 0;
+    imageHandler = (r) async {
+      calls++;
+      if (calls == 2) await hold.future;
+      final n = int.parse(r.url.pathSegments.last.split('.').first);
+      return http.Response.bytes(img(n), 200, headers: {'content-type': 'image/webp'});
+    };
+    final d = OfflineDownloader(
+      store: store,
+      userAgent: 'UA',
+      cookieFor: (h) async => '',
+      retryDelay: Duration.zero,
+      concurrency: 1,
+      clientFactory: () => MockClient((r) async {
+        reqs.add(r);
+        if (r.url.path == '/reader.php') return http.Response(jsonEncode(listBody), 200);
+        return imageHandler(r);
+      }),
+    );
+    await d.add([job('m', '1')], host);
+    await Future<void>.delayed(const Duration(milliseconds: 50));
+    d.pauseForBackground();
+    hold.complete();
+    await d.idle();
+    expect(d.jobs.single['status'], 'queued');
+    expect(store.has('m|1'), false);
+    d.resume(); // 背景中不会自己开始
+    await d.idle();
+    expect(d.jobs.single['status'], 'queued');
+    d.resumeForeground();
+    await d.idle();
+    expect(d.jobs.single['status'], 'done');
+    expect(reqs.where((q) => q.url.host == 'img.come100.com').length, 3);
+  });
 }

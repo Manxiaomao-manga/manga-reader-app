@@ -69,6 +69,13 @@ Future<void> _initOffline() async {
     userAgent: _webUa,
     cookieFor: _cookieHeader,
     allowedHosts: {_cnLineHost, ..._domains.map((d) => 'manga.$d')},
+    freeSpace: () async {
+      try {
+        return await const MethodChannel('mxm/storage').invokeMethod<int>('free');
+      } catch (_) {
+        return null;
+      }
+    },
   );
   await _dl.load();
 }
@@ -431,7 +438,7 @@ class MainPage extends StatefulWidget {
   State<MainPage> createState() => _MainPageState();
 }
 
-class _MainPageState extends State<MainPage> {
+class _MainPageState extends State<MainPage> with WidgetsBindingObserver {
   int _idx = 0;
   int _domainIdx = 0;
   int _attempt = 0;
@@ -511,6 +518,7 @@ class _MainPageState extends State<MainPage> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _ptr = PullToRefreshController(
       settings: PullToRefreshSettings(color: const Color(0xFF7c6af7)),
       onRefresh: () async => await _ctrl?.reload(),
@@ -519,6 +527,7 @@ class _MainPageState extends State<MainPage> {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _loadTimer?.cancel();
     _pushTimer?.cancel();
     _coverTimer?.cancel();
@@ -672,6 +681,17 @@ class _MainPageState extends State<MainPage> {
     _ctrl?.loadUrl(
       urlRequest: URLRequest(url: WebUri('https://${_offlineLibHosts[i]}/user/library.php')),
     );
+  }
+
+  // 2.4.0：切到别的 App 时缓存暂停，回来自动继续
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.paused || state == AppLifecycleState.hidden) {
+      _dl.pauseForBackground();
+    } else if (state == AppLifecycleState.resumed) {
+      _dl.resumeForeground();
+      _schedulePush();
+    }
   }
 
   void _showCover() {
