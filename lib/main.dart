@@ -14,6 +14,7 @@ import 'update_checker.dart';
 import 'offline/store.dart';
 import 'offline/downloader.dart';
 import 'offline/ui_html.dart';
+import 'offline/asset_file.dart';
 
 // Domain failover list (in priority order). If the primary domain becomes
 // unreachable (DNS block, DDoS, outage), the app automatically retries the
@@ -886,7 +887,7 @@ class _MainPageState extends State<MainPage> with WidgetsBindingObserver {
                   transparentBackground: true,
                   // 2.4.0：离线书架的页面和图片从手机里读（https://appassets.androidplatform.net/offline/…）
                   webViewAssetLoader: WebViewAssetLoader(pathHandlers: [
-                    InternalStoragePathHandler(path: '/offline/', directory: _offlineRoot),
+                    _OfflinePathHandler(),
                   ]),
                 ),
                 onWebViewCreated: (c) {
@@ -1131,4 +1132,25 @@ class _DotsPainter extends CustomPainter {
 
   @override
   bool shouldRepaint(_DotsPainter old) => old.step != step;
+}
+
+
+/// https://appassets.androidplatform.net/offline/… → 读 App 里的离线书架档案
+class _OfflinePathHandler extends CustomPathHandler {
+  _OfflinePathHandler() : super(path: '/offline/');
+
+  @override
+  Future<WebResourceResponse?> handle(String path) async {
+    final a = await readOfflineAsset(_offlineRoot, path);
+    if (a == null) return null;
+    final isText = a.mime.startsWith('text/') || a.mime.endsWith('json') || a.mime.endsWith('javascript');
+    return WebResourceResponse(
+      contentType: a.mime,
+      contentEncoding: isText ? 'utf-8' : null,
+      data: a.bytes,
+      statusCode: 200,
+      reasonPhrase: 'OK',
+      headers: {'Cache-Control': 'no-cache'},
+    );
+  }
 }
