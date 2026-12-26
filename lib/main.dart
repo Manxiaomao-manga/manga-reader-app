@@ -469,6 +469,8 @@ class _MainPageState extends State<MainPage> with WidgetsBindingObserver {
   Timer? _pushTimer;
   // 没网（已显示「没有网络」页或正在看离线书架）：点底部「书架」直接开 App 的离线书架
   bool _offlineMode = false;
+  // 线路2 连不上时先记住原本的线路；如果其实是整台手机没网，就还原（不要把使用者的线路2 改掉）
+  String? _lineBeforeFail;
   DateTime? _lastGrantCheck;
   bool _checkingGrants = false;
   DateTime? _lastMeasure;
@@ -558,6 +560,7 @@ class _MainPageState extends State<MainPage> with WidgetsBindingObserver {
     if (_isReaderUrl(failedUrl)) return;
     // 线路2 连不上：退回线路1（go-now），并记住，下次打开直接用线路1
     if (_lineHost != null && failedUrl.host.toLowerCase() == _lineHost) {
+      _lineBeforeFail = _lineHost;
       _lineHost = null;
       _pendingLineReset = true;
       _loadUrl(failedUrl.replace(host: 'manga.${_domains[0]}'));
@@ -566,6 +569,13 @@ class _MainPageState extends State<MainPage> with WidgetsBindingObserver {
     if (_domainIdx >= _domains.length - 1) {
       _loadTimer?.cancel();
       _offlineMode = true;
+      // 所有网址都连不上＝手机没网：回到原本的线路与主网址，下次（点底部按钮或重试）从头试
+      if (_lineBeforeFail != null) {
+        _lineHost = _lineBeforeFail;
+        _lineBeforeFail = null;
+      }
+      _pendingLineReset = false;
+      _domainIdx = 0;
       _ctrl?.loadData(data: _offlineHtml, mimeType: 'text/html', encoding: 'utf8');
       return;
     }
@@ -940,6 +950,7 @@ class _MainPageState extends State<MainPage> with WidgetsBindingObserver {
                     if (!url.path.endsWith('/user/library.php')) _openingOfflineLib = false;
                     // 连上网了：继续没做完的缓存、必要时重新验证阅读权限
                     _offlineMode = false;
+                    _lineBeforeFail = null;
                     _dl.resume();
                     _maybeCheckGrants(h, url.path);
                   }
