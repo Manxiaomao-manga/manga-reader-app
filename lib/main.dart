@@ -331,6 +331,11 @@ class _MainPageState extends State<MainPage> {
   bool _pendingLineReset = false;
   String? _lastOkHost = _savedOkHost;
   bool _openingOfflineLib = false;
+  // Android 的 WebView 在网页「载入失败」时也会触发 onLoadStop；
+  // 记下失败的网址，onLoadStop 遇到它就当作失败，不能当成「成功打开」（2.3.1 测试版 2）
+  String? _failedUrl;
+  List<String> _offlineLibHosts = const [];
+  int _offlineLibIdx = 0;
   bool _measuring = false;
   DateTime? _lastMeasure;
 
@@ -511,13 +516,26 @@ class _MainPageState extends State<MainPage> {
 
   // 没网时打开离线书架：回到最后一次成功打开的网站（离线章节就存在那里），
   // 由网站的 Service Worker 显示离线书架；这次载入不计时、也不切换备援网域。
+  // 依序试：最后成功的网站 → 线路2 → 线路1 → 其他备援网域，哪个有离线书架就用哪个。
   void _openOfflineLibrary() {
     _loadTimer?.cancel();
     _attempt++;
     _openingOfflineLib = true;
-    final base = _lastOkHost != null ? 'https://$_lastOkHost' : _currentBase;
+    final hosts = <String>[];
+    void add(String? h) { if (h != null && h.isNotEmpty && !hosts.contains(h)) hosts.add(h); }
+    add(_lastOkHost);
+    add(_savedLineHost);
+    add(_cnLineHost);
+    for (final d in _domains) { add('manga.$d'); }
+    _offlineLibHosts = hosts;
+    _offlineLibIdx = 0;
+    _loadOfflineLibAt(0);
+  }
+
+  void _loadOfflineLibAt(int i) {
+    _offlineLibIdx = i;
     _ctrl?.loadUrl(
-      urlRequest: URLRequest(url: WebUri('$base/user/library.php')),
+      urlRequest: URLRequest(url: WebUri('https://${_offlineLibHosts[i]}/user/library.php')),
     );
   }
 
@@ -575,12 +593,20 @@ class _MainPageState extends State<MainPage> {
                   // so arm the same bounded timeout for it manually.
                   _armTimeout(Uri.parse(_tabUrl(0)));
                 },
-                onLoadStart: (c, url) => setState(() => _progress = 0.05),
+                onLoadStart: (c, url) {
+                  _failedUrl = null;
+                  setState(() => _progress = 0.05);
+                },
                 onProgressChanged: (c, p) {
                   setState(() => _progress = p / 100);
                   if (p == 100) _ptr?.endRefreshing();
                 },
                 onLoadStop: (c, url) {
+                  // 载入失败的页面也会走到这里：不要取消下一个网址的计时，也不要当成成功
+                  if (url != null && _failedUrl != null && url.toString() == _failedUrl) {
+                    _ptr?.endRefreshing();
+                    return;
+                  }
                   _loadTimer?.cancel();
                   if (url != null && _isMangaHost(url)) {
                     final h = url.host.toLowerCase();
@@ -613,9 +639,15 @@ class _MainPageState extends State<MainPage> {
                   if ((request.isForMainFrame ?? true) &&
                       _isMangaHost(request.url) &&
                       !_isReaderUrl(request.url)) {
+                    _failedUrl = request.url.toString();
                     _loadTimer?.cancel();
                     if (_openingOfflineLib) {
-                      // 离线书架也打不开：显示说明，不要再绕回「没有网络」页
+                      // 这个网站没有离线书架：换下一个试
+                      if (_offlineLibIdx + 1 < _offlineLibHosts.length) {
+                        _loadOfflineLibAt(_offlineLibIdx + 1);
+                        return;
+                      }
+                      // 全部都打不开：显示说明，不要再绕回「没有网络」页
                       _openingOfflineLib = false;
                       _ctrl?.loadData(data: _offlineLibFailHtml, mimeType: 'text/html', encoding: 'utf8');
                       return;
