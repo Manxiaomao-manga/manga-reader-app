@@ -467,6 +467,8 @@ class _MainPageState extends State<MainPage> with WidgetsBindingObserver {
   bool _covering = true;
   Timer? _coverTimer;
   Timer? _pushTimer;
+  // 没网（已显示「没有网络」页或正在看离线书架）：点底部「书架」直接开 App 的离线书架
+  bool _offlineMode = false;
   DateTime? _lastGrantCheck;
   bool _checkingGrants = false;
   DateTime? _lastMeasure;
@@ -540,6 +542,10 @@ class _MainPageState extends State<MainPage> with WidgetsBindingObserver {
 
   void _switchTab(int i) {
     setState(() => _idx = i);
+    if (_offlineMode && _tabPaths[i].path == '/user/library.php') {
+      _openNativeLibrary();
+      return;
+    }
     _loadUrl(Uri.parse(_tabUrl(i)));
   }
 
@@ -559,6 +565,7 @@ class _MainPageState extends State<MainPage> with WidgetsBindingObserver {
     }
     if (_domainIdx >= _domains.length - 1) {
       _loadTimer?.cancel();
+      _offlineMode = true;
       _ctrl?.loadData(data: _offlineHtml, mimeType: 'text/html', encoding: 'utf8');
       return;
     }
@@ -654,6 +661,7 @@ class _MainPageState extends State<MainPage> with WidgetsBindingObserver {
   // 由网站的 Service Worker 显示离线书架；这次载入不计时、也不切换备援网域。
   // 依序试：最后成功的网站 → 线路2 → 线路1 → 其他备援网域，哪个有离线书架就用哪个。
   void _openNativeLibrary([String? key]) {
+    _offlineMode = true;
     _loadTimer?.cancel();
     _attempt++;
     _openingOfflineLib = false;
@@ -931,6 +939,7 @@ class _MainPageState extends State<MainPage> with WidgetsBindingObserver {
                     }
                     if (!url.path.endsWith('/user/library.php')) _openingOfflineLib = false;
                     // 连上网了：继续没做完的缓存、必要时重新验证阅读权限
+                    _offlineMode = false;
                     _dl.resume();
                     _maybeCheckGrants(h, url.path);
                   }
