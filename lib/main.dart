@@ -86,10 +86,15 @@ Future<void> _initOffline() async {
   await _dl.load();
 }
 
-const _webUa = 'Mozilla/5.0 (Linux; Android 12; Mobile) '
+const _androidUa = 'Mozilla/5.0 (Linux; Android 12; Mobile) '
     'AppleWebKit/537.36 (KHTML, like Gecko) '
     'Chrome/120.0.0.0 Mobile Safari/537.36 '
     '$_appUaTag';
+// iPhone 版（IPA）：让网站认得是 iPhone，网站会自动藏离线缓存、APK 下载等安卓才有的功能
+const _iosUa = 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) '
+    'AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 '
+    '$_appUaTag';
+final String _webUa = Platform.isIOS ? _iosUa : _androidUa;
 
 Future<File> _okHostFile() async =>
     File('${(await getApplicationSupportDirectory()).path}/last_ok_host.txt');

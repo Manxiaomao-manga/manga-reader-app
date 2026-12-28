@@ -1,0 +1,90 @@
+name: Build iOS IPA (unsigned)
+# 2026-12-29：iPhone 版 = 无签名 IPA，给用户自己签名安装（爱思助手 / AltStore / 淘宝签名）。
+# 只在 ios 分支或手动触发时打包，不会动到安卓的 Release v1。
+
+on:
+  push:
+    branches: [ios]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.47.0'
+          cache: true
+
+      # 仓库里只有安卓项目，iOS 项目在打包机上现场产生
+      - name: Create iOS project
+        run: |
+          flutter create --platforms=ios --org com.mangaxiaocat --project-name manga_xiaomao .
+          git checkout -- lib test pubspec.yaml README.md 2>/dev/null || true
+          ls ios
+
+      - name: Install Flutter dependencies
+        run: flutter pub get
+
+      - name: Analyze
+        run: flutter analyze --no-fatal-infos --no-fatal-warnings lib test
+
+      - name: App name, icon and splash for iOS
+        run: |
+          P=ios/Runner/Info.plist
+          /usr/libexec/PlistBuddy -c "Set :CFBundleDisplayName 漫小猫" $P
+          /usr/libexec/PlistBuddy -c "Set :CFBundleName 漫小猫" $P
+          # 只给 iPhone，避免 iPad 版面问题；只要直向
+          /usr/libexec/PlistBuddy -c "Delete :UISupportedInterfaceOrientations~ipad" $P || true
+          perl -pi -e 's/^  ios: false$/  ios: true/' pubspec.yaml
+          perl -pi -e 's/^(flutter_launcher_icons:)$/$1\n  remove_alpha_ios: true/' pubspec.yaml
+          grep -n "ios" pubspec.yaml
+          dart run flutter_launcher_icons
+          dart run flutter_native_splash:create
+
+      - name: Build iOS (no codesign)
+        run: flutter build ios --release --no-codesign
+
+      - name: Package IPA
+        run: |
+          rm -rf Payload
+          mkdir Payload
+          cp -R build/ios/iphoneos/Runner.app Payload/
+          zip -qry MangaXiaomao.ipa Payload
+          ls -lh MangaXiaomao.ipa
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MangaXiaomao-ipa
+          path: MangaXiaomao.ipa
+          if-no-files-found: error
+
+      - name: Create / Update iOS Release
+        if: github.ref == 'refs/heads/ios'
+        uses: ncipollo/release-action@v1
+        with:
+          artifacts: "MangaXiaomao.ipa"
+          tag: "ios-v1"
+          commit: ios
+          name: "漫小猫 iPhone 版（无签名 IPA）"
+          body: |
+            ## 漫小猫 iPhone 版（无签名 IPA）
+
+            这是**没有签名**的安装包，需要自己签名后才能装到 iPhone：
+            - 电脑用「爱思助手」→ IPA 签名（用自己的 Apple ID，免费，7 天要重签一次）
+            - 或用 AltStore / SideStore 安装
+            - 或找第三方签名服务
+
+            网页内容会自动更新，App 本身很少需要换新版。
+          allowUpdates: true
+          removeArtifacts: true
+          makeLatest: false
+          token: ${{ secrets.GITHUB_TOKEN }}

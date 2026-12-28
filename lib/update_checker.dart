@@ -36,6 +36,13 @@ Future<Map<String, dynamic>?> _fetchLatestVersion() async {
 /// background check on app launch, so it never bothers the user unless
 /// there's actually something to show.
 Future<void> checkForUpdate(BuildContext context, {required bool silent}) async {
+  // iPhone 版（自签 IPA）不能在 App 里装 APK：网页内容会自动更新，App 外壳要换新版时到下载页重新下载 IPA
+  if (Platform.isIOS) {
+    if (!silent && context.mounted) {
+      _showSnack(context, 'iPhone 版内容会自动更新；如有新版 App，请到「下载 App」页面重新安装');
+    }
+    return;
+  }
   final info = await _fetchLatestVersion();
   final packageInfo = await PackageInfo.fromPlatform();
   final currentCode = int.tryParse(packageInfo.buildNumber) ?? 0;
