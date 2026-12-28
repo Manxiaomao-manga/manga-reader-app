@@ -89,3 +89,10 @@ jobs:
           removeArtifacts: true
           makeLatest: false
           token: ${{ secrets.GITHUB_TOKEN }}
+
+      # 安卓的 v1 要一直是「最新版」（有人用 releases/latest 找 APK）
+      - name: Keep Android v1 as latest release
+        if: github.ref == 'refs/heads/ios'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release edit v1 --latest -R "$GITHUB_REPOSITORY" || true
