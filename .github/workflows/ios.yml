@@ -28,6 +28,7 @@ jobs:
         run: |
           flutter create --platforms=ios --org com.mangaxiaocat --project-name manga_xiaomao .
           git checkout -- lib test pubspec.yaml README.md 2>/dev/null || true
+          git clean -fdq -- lib test   # 去掉 flutter create 加的范本档（例如 test/widget_test.dart）
           ls ios
 
       - name: Install Flutter dependencies
