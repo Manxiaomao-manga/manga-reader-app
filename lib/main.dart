@@ -34,7 +34,7 @@ const _cnLineHostOld = 'cn.manxiaomao.com';
 // 2.4.0 第一次打开：把旧网址（go-now／cn）的登录交接到新网址，只做一次
 String? _migrateUrl;
 const _lineGapMs = 100;
-const _appUaTag = 'MangaXiaomaoApp/2.4.0';
+const _appUaTag = 'MangaXiaomaoApp/2.4.1';
 String? _savedLineHost;
 // 2.3.1：最后一次成功打开的网站（离线章节存在那个网站的浏览器缓存里，离线书架要回到同一个网站才看得到）
 String? _savedOkHost;
@@ -513,6 +513,8 @@ class _MainPageState extends State<MainPage> with WidgetsBindingObserver {
   DateTime? _lastGrantCheck;
   bool _checkingGrants = false;
   DateTime? _lastMeasure;
+  // 2.4.1：最近一次页面载入完成的时间（阅读页只在刚换到下一话时才可切线）
+  DateTime? _loadDoneAt;
 
   String get _currentBase => (_lineHost != null && _domainIdx == 0)
       ? 'https://$_lineHost'
@@ -618,6 +620,8 @@ class _MainPageState extends State<MainPage> with WidgetsBindingObserver {
       _lineBeforeFail = _lineHost;
       _lineHost = null;
       _pendingLineReset = true;
+      // 2.4.1：线路2 可能只是一时连不上（中转机切换、几秒闪断），下一页就重新测速，不要等 30 分钟
+      _lastMeasure = null;
       _loadUrl(failedUrl.replace(host: 'manga.${_domains[0]}'));
       return;
     }
@@ -666,8 +670,15 @@ class _MainPageState extends State<MainPage> with WidgetsBindingObserver {
       } else {
         if (c != null && (m == null || m - c > _lineGapMs)) want = 'cn';
       }
-      // 正在看漫画时不打断；只在默认网域（没有进入备援网域）时切换
-      if (want == null || _domainIdx != 0 || _isReaderPage || !mounted) return;
+      // 正在看漫画时不打断：阅读页只在刚打开这一话（载入完成 8 秒内、测速也测完）才切，
+      // 等于换下一话时切（2.4.1；2.4.0 起阅读页完全不切，一直看漫画的人就一直换不过去）
+      // 只在默认网域（没有进入备援网域）时切换
+      if (want == null || _domainIdx != 0 || !mounted) return;
+      if (_isReaderPage &&
+          (_loadDoneAt == null || DateTime.now().difference(_loadDoneAt!) > const Duration(seconds: 8))) {
+        _lastMeasure = null; // 这次没切成，下一话再测
+        return;
+      }
       await _switchLine(want, onCn ? c : m, want == 'cn' ? c : m);
     } finally {
       _measuring = false;
@@ -1042,6 +1053,7 @@ class _MainPageState extends State<MainPage> with WidgetsBindingObserver {
                     _updateCheckedThisSession = true;
                     checkForUpdate(context, silent: true);
                   }
+                  _loadDoneAt = DateTime.now();
                   _maybeMeasureLines();
                 },
                 onReceivedError: (c, request, error) {
