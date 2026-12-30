@@ -660,6 +660,12 @@ class _MainPageState extends State<MainPage> with WidgetsBindingObserver {
     }
     _measuring = true;
     try {
+      // 2.4.2：后台开了「线路2 仅限 VIP」（网页 MXM_LT.vo=1）就不依测速切换：
+      // VIP 由网页带去线路2、其他人由服务器带回线路1，App 跟着网址记住线路（onLoadStop）
+      try {
+        final vo = await _ctrl?.evaluateJavascript(source: '(window.MXM_LT&&MXM_LT.vo)?1:0');
+        if (vo == 1 || vo == '1' || vo == 1.0) return;
+      } catch (_) {}
       final r = await Future.wait([_pingMs('manga.${_domains[0]}'), _pingMs(_cnLineHost)]);
       _lastMeasure = DateTime.now();
       final m = r[0], c = r[1];
