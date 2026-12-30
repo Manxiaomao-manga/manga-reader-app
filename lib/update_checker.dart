@@ -11,12 +11,12 @@ import 'package:open_filex/open_filex.dart';
 // the update check from ever completing.
 const _versionCheckDomains = ['manxiaomao.com', 'go-now.uk', 'come100.com'];
 
-Future<Map<String, dynamic>?> _fetchLatestVersion() async {
+Future<Map<String, dynamic>?> _fetchLatestVersion({bool auto = false}) async {
   for (final d in _versionCheckDomains) {
     try {
       final resp = await http
           .get(
-            Uri.parse('https://manga.$d/api/app_version.php'),
+            Uri.parse('https://manga.$d/api/app_version.php${auto ? '?auto=1' : ''}'),   // 2.4.1：自动检查带 auto=1（服务器可设成只在手动检查时提醒）
             headers: const {'User-Agent': 'MangaXiaomaoApp/2.3.0'},
           )
           .timeout(const Duration(seconds: 6));
@@ -43,7 +43,7 @@ Future<void> checkForUpdate(BuildContext context, {required bool silent}) async 
     }
     return;
   }
-  final info = await _fetchLatestVersion();
+  final info = await _fetchLatestVersion(auto: silent);
   final packageInfo = await PackageInfo.fromPlatform();
   final currentCode = int.tryParse(packageInfo.buildNumber) ?? 0;
 
