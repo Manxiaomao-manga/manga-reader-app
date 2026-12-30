@@ -34,7 +34,7 @@ const _cnLineHostOld = 'cn.manxiaomao.com';
 // 2.4.0 第一次打开：把旧网址（go-now／cn）的登录交接到新网址，只做一次
 String? _migrateUrl;
 const _lineGapMs = 100;
-const _appUaTag = 'MangaXiaomaoApp/2.4.1';
+const _appUaTag = 'MangaXiaomaoApp/2.4.3';   // 每次出新版都要改（2.4.2 忘了改，送出的还是 2.4.1）
 String? _savedLineHost;
 // 2.3.1：最后一次成功打开的网站（离线章节存在那个网站的浏览器缓存里，离线书架要回到同一个网站才看得到）
 String? _savedOkHost;
